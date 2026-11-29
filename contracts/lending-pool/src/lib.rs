@@ -111,7 +111,11 @@ mod test_admin_transfer;
 #[cfg(test)]
 mod test_request_cooldown;
 
+#[cfg(test)]
+mod test_repayment_reference;
+
 pub use crate::errors::{BatchRepayError, LoanAssumptionError, PoolError, RateAdjustmentError};
+use crate::events::{emit_event, emit_event_with_legacy};
 pub use crate::types::{
     BatchDisburseItem, BatchRepayItem, BorrowRateCurve, CreditLine, DailyRepaymentWindow, DataKey, DepositGraceLot,
     EarlyRepaymentFeeSchedule,
@@ -123,7 +127,6 @@ pub use crate::types::{
     RepaymentAssetRecord, RepaymentSchedule, RestructureProposal, ScheduleView, Tranche, TrancheInfo, WindDownStatus,
     YieldMode,
 };
-use crate::events::emit_event;
 use soroban_sdk::xdr::ToXdr;
 use soroban_sdk::{
     contract, contractimpl, symbol_short, token, Address, BytesN, Env, IntoVal, Symbol, Vec,
@@ -190,6 +193,7 @@ const DEFAULT_ADMIN_TRANSFER_WINDOW_SECS: u64 = 7 * 24 * 60 * 60;
 /// repayment (loan, schedule, tranche and token writes), so the cap keeps the
 /// transaction inside Soroban's per-transaction resource limits.
 const MAX_REPAY_BATCH_SIZE: u32 = 20;
+const MAX_REPAYMENT_REFERENCE_BYTES: u32 = 128;
 
 /// Oracle prices are fixed-point with 7 decimals (the pool token's own
 /// precision): a price of `ORACLE_PRICE_SCALE` values one unit of collateral
@@ -1465,6 +1469,7 @@ impl LendingPoolContract {
         borrower: &Address,
         amount: i128,
         funded: bool,
+        reference: Option<soroban_sdk::String>,
     ) -> Result<(), PoolError> {
         let fee = Self::read_quote_fee(env, loan_id).min(amount);
         // A fee is always paid in the pool token, which a repayment already
@@ -1545,8 +1550,20 @@ impl LendingPoolContract {
             .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
 
         let loan_seq = Self::next_loan_seq(env, &loan_id);
-        emit_event(env, 1, (symbol_short!("repay"),),
-            (borrower.clone(), loan_id.clone(), amount, 0i128, loan_seq),);
+        emit_event_with_legacy(
+            env,
+            2,
+            (symbol_short!("repay"),),
+            (
+                borrower.clone(),
+                loan_id.clone(),
+                amount,
+                0i128,
+                reference,
+                loan_seq,
+            ),
+            (borrower.clone(), loan_id.clone(), amount, 0i128, loan_seq),
+        );
         let loan_seq = Self::next_loan_seq(env, &loan_id);
         emit_event(env, 1, (symbol_short!("pay_quote"), symbol_short!("used")),
             (loan_id.clone(), quoted_amount, loan_seq),);
@@ -4811,7 +4828,23 @@ impl LendingPoolContract {
         loan_id: BytesN<32>,
         amount: i128,
     ) -> Result<(), PoolError> {
-        Self::do_repay(env, borrower, loan_id, amount, false)
+        Self::do_repay(env, borrower, loan_id, amount, false, None)
+    }
+
+    /// Repay a loan with an optional servicer reconciliation reference.
+    ///
+    /// References are limited to 128 UTF-8 bytes and are included unchanged
+    /// in the version 2 `repay` event. A longer reference is rejected before
+    /// authorization, accounting, or token transfers. Use `repay` when no
+    /// reference is needed; it emits the same event with `None`.
+    pub fn repay_with_reference(
+        env: Env,
+        borrower: Address,
+        loan_id: BytesN<32>,
+        amount: i128,
+        reference: Option<soroban_sdk::String>,
+    ) -> Result<(), PoolError> {
+        Self::do_repay(env, borrower, loan_id, amount, false, reference)
     }
 
     /// Repay several loans in one transaction. The `servicer` pays for every
@@ -4868,8 +4901,15 @@ impl LendingPoolContract {
         // an entry that fails here still leaves none of the batch applied.
         for i in 0..len {
             let item = entries.get_unchecked(i);
-            Self::apply_repay(env.clone(), servicer.clone(), item.loan_id, item.amount, false)
-                .map_err(Self::batch_repay_error)?;
+            Self::apply_repay(
+                env.clone(),
+                servicer.clone(),
+                item.loan_id,
+                item.amount,
+                false,
+                None,
+            )
+            .map_err(Self::batch_repay_error)?;
         }
         Ok(len)
     }
@@ -4965,7 +5005,7 @@ impl LendingPoolContract {
             &env.current_contract_address(),
             &to_pull,
         );
-        Self::do_repay(env, borrower, loan_id, credited, true)
+        Self::do_repay(env, borrower, loan_id, credited, true, None)
     }
 
     /// 10^exp, or `InvalidAmount` when it would overflow.
@@ -5006,10 +5046,18 @@ impl LendingPoolContract {
         loan_id: BytesN<32>,
         amount: i128,
         funded: bool,
+        reference: Option<soroban_sdk::String>,
     ) -> Result<(), PoolError> {
+        if reference
+            .as_ref()
+            .map(|value| value.len() > MAX_REPAYMENT_REFERENCE_BYTES)
+            .unwrap_or(false)
+        {
+            return Err(PoolError::InvalidAmount);
+        }
         Self::check_function_not_paused(&env, PauseGroup::Repayments)?;
         borrower.require_auth();
-        Self::apply_repay(env, borrower, loan_id, amount, funded)
+        Self::apply_repay(env, borrower, loan_id, amount, funded, reference)
     }
 
     /// The repayment itself, with the pause check and the payer's
@@ -5021,6 +5069,7 @@ impl LendingPoolContract {
         loan_id: BytesN<32>,
         amount: i128,
         funded: bool,
+        reference: Option<soroban_sdk::String>,
     ) -> Result<(), PoolError> {
         if amount <= 0 {
             return Err(PoolError::InvalidAmount);
@@ -5073,7 +5122,7 @@ impl LendingPoolContract {
         // payment or leaving a residual balance.
         if quoted_payoff {
             Self::settle_quoted_payoff(
-                &env, &config, &loan_id, &mut loan, &borrower, amount, funded,
+                &env, &config, &loan_id, &mut loan, &borrower, amount, funded, reference,
             )?;
             return Ok(());
         }
@@ -5471,14 +5520,26 @@ impl LendingPoolContract {
             .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
 
         let loan_seq = Self::next_loan_seq(&env, &loan_id);
-        emit_event(&env, 1, (symbol_short!("repay"),),
+        emit_event_with_legacy(
+            &env,
+            2,
+            (symbol_short!("repay"),),
+            (
+                borrower.clone(),
+                loan_id.clone(),
+                amount,
+                remaining - amount,
+                reference,
+                loan_seq,
+            ),
             (
                 borrower.clone(),
                 loan_id.clone(),
                 amount,
                 remaining - amount,
                 loan_seq,
-            ),);
+            ),
+        );
 
         Ok(())
     }
@@ -5670,7 +5731,9 @@ impl LendingPoolContract {
         }
         Self::consume_daily_repayment_allowance(&env, &borrower, amount)?;
         Self::accrue_interest(&env, &mut loan);
-        Self::settle_quoted_payoff(&env, &config, &loan_id, &mut loan, &borrower, amount, false)?;
+        Self::settle_quoted_payoff(
+            &env, &config, &loan_id, &mut loan, &borrower, amount, false, None,
+        )?;
         Ok(())
     }
 

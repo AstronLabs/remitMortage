@@ -1,6 +1,6 @@
 {
   "contract": "lending-pool",
-  "schemaVersion": 3,
+  "schemaVersion": 4,
   "changes": [
     {
       "version": 1,
@@ -13,6 +13,10 @@
     {
       "version": 3,
       "summary": "lending-pool and escrow events carry their schema version as the last topic"
+    },
+    {
+      "version": 4,
+      "summary": "repay event gains an optional reconciliation reference before the loan sequence"
     }
   ],
   "events": {
@@ -893,7 +897,7 @@
         "dataKind": "tuple",
         "data": [
           "loan_id",
-          "amount",
+          "quoted_amount",
           "loan_seq"
         ],
         "version": 1
@@ -946,6 +950,17 @@
       }
     ],
     "prepay_closed": [
+      {
+        "topicArgs": [],
+        "dataKind": "tuple",
+        "data": [
+          "loan_id",
+          "false",
+          "fee",
+          "loan_seq"
+        ],
+        "version": 1
+      },
       {
         "topicArgs": [],
         "dataKind": "tuple",
@@ -1119,9 +1134,10 @@
           "loan_id",
           "amount",
           "0i128",
+          "reference",
           "loan_seq"
         ],
-        "version": 1
+        "version": 2
       },
       {
         "topicArgs": [],
@@ -1131,9 +1147,10 @@
           "loan_id",
           "amount",
           "remaining - amount",
+          "reference",
           "loan_seq"
         ],
-        "version": 1
+        "version": 2
       }
     ],
     "rpy_cap": [
