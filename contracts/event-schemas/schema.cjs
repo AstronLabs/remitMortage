@@ -141,7 +141,7 @@ function extractFromSource(src) {
     if (ev) found.push(ev);
     re.lastIndex = close;
   }
-  // `emit_event(env, <version>, <topics>, <data>)` is the versioned wrapper the
+  // `emit_event` and `emit_event_with_legacy` are the versioned wrappers the
   // lending-pool and escrow contracts use; the version becomes the last topic.
   const emit = /\bemit_event\s*\(/g;
   while ((m = emit.exec(code))) {
@@ -152,6 +152,16 @@ function extractFromSource(src) {
     const ev = parsePublish(parts.slice(2).join(","));
     if (ev && Number.isInteger(version)) found.push({ ...ev, version });
     emit.lastIndex = close;
+  }
+  const emitWithLegacy = /\bemit_event_with_legacy\s*\(/g;
+  while ((m = emitWithLegacy.exec(code))) {
+    const open = m.index + m[0].length - 1;
+    const close = matchClose(code, open);
+    const parts = splitTopLevel(code.slice(open + 1, close));
+    const version = Number(parts[1]);
+    const ev = parsePublish(parts.slice(2, 4).join(","));
+    if (ev && Number.isInteger(version)) found.push({ ...ev, version });
+    emitWithLegacy.lastIndex = close;
   }
   return found;
 }
