@@ -54,7 +54,10 @@ fn go_late(env: &Env, pool: &Pool<'_>, loan: &Loan, overdue_ledgers: u32) {
 
 /// Uncapped fee for `days` overdue days (the contract's own arithmetic).
 fn fee_for_days(pool: &Pool<'_>, installment: i128, days: i128) -> i128 {
-    installment * pool.client.get_daily_penalty_bps() as i128 * days / 10_000
+    round_up_div(
+        installment * pool.client.get_daily_penalty_bps() as i128 * days,
+        BPS_SCALE as i128,
+    )
 }
 
 /// Asserts that exactly `installment + fee` is the minimum accepted late
