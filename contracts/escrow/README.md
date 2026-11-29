@@ -1,5 +1,8 @@
 # Escrow contract
 
+Public transaction amount validation is audited in
+[`../AMOUNT_VALIDATION.md`](../AMOUNT_VALIDATION.md).
+
 ## Event schema versions
 
 Every event is published through `emit_event` (`src/events.rs`), which appends

@@ -51,7 +51,7 @@ fn test_utilization_low_tier_fee() {
     assert_eq!(client.get_withdrawal_fee_bps(), 10u32);
     
     // Preview: 10_000 withdrawal at 0.1% = 10 fee, 9990 net
-    let preview = client.preview_withdrawal_fee(&10_000_0000000i128);
+    let preview = client.preview_withdrawal_fee(&10_000_0000000i128).unwrap();
     assert_eq!(preview, (10_000_0000000i128, 1_0000000i128, 9_999_0000000i128, 10u32, 3_000u32));
 }
 
@@ -73,7 +73,7 @@ fn test_utilization_medium_tier_fee() {
     assert_eq!(client.get_withdrawal_fee_bps(), 50u32);
     
     // Preview: 10_000 withdrawal at 0.5% = 50 fee
-    let preview = client.preview_withdrawal_fee(&10_000_0000000i128);
+    let preview = client.preview_withdrawal_fee(&10_000_0000000i128).unwrap();
     assert_eq!(preview, (10_000_0000000i128, 50_0000000i128, 9_950_0000000i128, 50u32, 6_000u32));
 }
 
@@ -95,7 +95,7 @@ fn test_utilization_high_tier_fee() {
     assert_eq!(client.get_withdrawal_fee_bps(), 200u32);
     
     // Preview: 10_000 withdrawal at 2% = 200 fee
-    let preview = client.preview_withdrawal_fee(&10_000_0000000i128);
+    let preview = client.preview_withdrawal_fee(&10_000_0000000i128).unwrap();
     assert_eq!(preview, (10_000_0000000i128, 200_0000000i128, 9_800_0000000i128, 200u32, 9_000u32));
 }
 

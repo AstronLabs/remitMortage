@@ -10,6 +10,10 @@ mod storage_key_check;
 #[cfg(test)]
 mod test_storage_keys;
 
+#[allow(dead_code)]
+#[path = "../../amount_validation.rs"]
+mod amount_validation;
+
 mod auto_deposit;
 mod errors;
 mod events;
@@ -51,6 +55,9 @@ mod test_scheduled_release;
 
 #[cfg(test)]
 mod test_event_versions;
+
+#[cfg(test)]
+mod test_zero_amount;
 
 pub use crate::errors::EscrowError;
 use crate::events::emit_event;
@@ -105,6 +112,10 @@ pub struct EscrowContract;
 
 /// Internal helpers.
 impl EscrowContract {
+    fn validate_positive_amount(amount: i128) -> Result<(), EscrowError> {
+        amount_validation::validate_positive(amount).map_err(|_| EscrowError::InvalidAmount)
+    }
+
     fn get_config(env: &Env) -> Result<EscrowConfig, EscrowError> {
         env.storage()
             .instance()
@@ -390,9 +401,7 @@ impl EscrowContract {
         Self::check_not_paused(&env)?;
         Self::check_whitelist(&env, &borrower)?;
         Self::non_reentrant(&env, || {
-            if amount <= 0 {
-                return Err(EscrowError::InvalidAmount);
-            }
+            Self::validate_positive_amount(amount)?;
 
             let config = Self::get_config(&env)?;
             let mut record = Self::get_borrower(&env, &borrower, &goal_id);
@@ -497,9 +506,7 @@ impl EscrowContract {
         borrower.require_auth();
         Self::check_not_paused(&env)?;
         Self::non_reentrant(&env, || {
-            if amount <= 0 {
-                return Err(EscrowError::InvalidAmount);
-            }
+            Self::validate_positive_amount(amount)?;
 
             let config = Self::get_config(&env)?;
             let mut record = Self::get_borrower(&env, &borrower, &goal_id);
@@ -589,9 +596,7 @@ impl EscrowContract {
         Self::check_whitelist(&env, &borrower)?;
 
         Self::non_reentrant(&env, || {
-            if amount <= 0 {
-                return Err(EscrowError::InvalidAmount);
-            }
+            Self::validate_positive_amount(amount)?;
             if from_goal_id == to_goal_id {
                 return Err(EscrowError::InvalidAmount);
             }
@@ -834,7 +839,7 @@ impl EscrowContract {
         let config = Self::get_config(&env)?;
         config.admin.require_auth();
 
-        if cap_per_period < 0 {
+        if amount_validation::validate_non_negative(cap_per_period).is_err() {
             return Err(EscrowError::InvalidAmount);
         }
 

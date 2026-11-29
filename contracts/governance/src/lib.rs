@@ -9,6 +9,10 @@ mod storage_key_check;
 #[cfg(test)]
 mod test_storage_keys;
 
+#[allow(dead_code)]
+#[path = "../../amount_validation.rs"]
+mod amount_validation;
+
 use soroban_sdk::{
     contract, contractimpl, contracttype, symbol_short, Address, Bytes, Env, IntoVal, Map, Symbol,
     Vec,
@@ -486,7 +490,7 @@ impl GovernanceContract {
         if admin != config.admin {
             panic!("Address is not the admin");
         }
-        if min_stake < 0 {
+        if amount_validation::validate_non_negative(min_stake).is_err() {
             panic!("Minimum stake cannot be negative");
         }
         config.min_stake_to_submit = min_stake;
@@ -1002,6 +1006,26 @@ mod test {
         let evidence_hash = Bytes::from_slice(&env, b"QmEvidenceHash");
         let proposal_id = client.submit_proposal(&signer1, &1, &evidence_hash);
         assert_eq!(proposal_id, 1);
+    }
+
+    #[test]
+    fn test_zero_minimum_stake_remains_a_valid_disable_value() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let contract_id = env.register(GovernanceContract, ());
+        let client = GovernanceContractClient::new(&env, &contract_id);
+        let admin = Address::generate(&env);
+        let guardian = Address::generate(&env);
+        let signer = Address::generate(&env);
+        let mut signers = Vec::new(&env);
+        signers.push_back(signer);
+        client.initialize(&admin, &guardian, &signers, &10_000);
+
+        client.set_min_stake_to_submit(&admin, &5_000);
+        client.set_min_stake_to_submit(&admin, &0);
+
+        assert_eq!(client.get_min_stake_to_submit(), 0);
     }
 
     // ── Vote delegation ──────────────────────────────────────────────────
