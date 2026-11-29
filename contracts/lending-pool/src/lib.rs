@@ -116,18 +116,18 @@ mod test_admin_transfer;
 mod test_request_cooldown;
 
 pub use crate::errors::{BatchRepayError, LoanAssumptionError, PoolError, RateAdjustmentError};
+use crate::events::emit_event;
 pub use crate::types::{
-    AdminActionInfo, BatchDisburseItem, BatchRepayItem, BorrowRateCurve, CreditLine, DailyRepaymentWindow, DataKey, DepositGraceLot,
-    EarlyRepaymentFeeSchedule,
-    FeatureKey, HalvingInfo, InvestorLockupPosition, InvestorRecord, LoanAssumptionRequest,
+    AdminActionInfo, BatchDisburseItem, BatchRepayItem, BorrowRateCurve, CreditLine,
+    DailyRepaymentWindow, DataKey, DepositGraceLot, EarlyRepaymentFeeSchedule, FeatureKey,
+    HalvingInfo, InvestorLockupPosition, InvestorRecord, LoanAssumptionRequest,
     LoanClosingStatement, LoanCollateralRecord, LoanIntroConfig, LoanOriginTerms, LoanPhase,
     LoanPortabilitySnapshot, LoanRecord, LoanStatus, LoanSummary, LoanSummaryPage, LockupTier,
     PauseGroup, PayoffQuote, PendingCapChange, PendingHaircutChange, PendingRateCurveChange,
-    PendingUpgradeRecord, PendingWindDown, PoolConfig, PoolExtKey, PoolHealth, ProofOfReserves, RiskTier,
-    RepaymentAssetRecord, RepaymentSchedule, RestructureProposal, ScheduleView, Tranche, TrancheInfo, WindDownStatus,
-    YieldMode,
+    PendingUpgradeRecord, PendingWindDown, PoolConfig, PoolExtKey, PoolHealth, ProofOfReserves,
+    RepaymentAssetRecord, RepaymentSchedule, RestructureProposal, RiskTier, ScheduleView, Tranche,
+    TrancheInfo, WindDownStatus, YieldMode,
 };
-use crate::events::emit_event;
 use soroban_sdk::xdr::ToXdr;
 use soroban_sdk::{
     contract, contractimpl, symbol_short, token, Address, BytesN, Env, IntoVal, Symbol, Vec,
@@ -301,18 +301,14 @@ pub struct LendingPoolContract;
 impl LendingPoolContract {
     const ADMIN_ACTION_INFO_KEY: &'static str = "admin_action_info";
 
-    fn authorize_admin_action(
-        env: &Env,
-        admin: &Address,
-        action_type: &str,
-    ) {
+    fn authorize_admin_action(env: &Env, admin: &Address, action_type: &str) {
         admin.require_auth();
         let key = Symbol::new(env, Self::ADMIN_ACTION_INFO_KEY);
-        let mut info: AdminActionInfo = env
-            .storage()
-            .instance()
-            .get(&key)
-            .unwrap_or(AdminActionInfo {
+        let mut info: AdminActionInfo =
+            env.storage()
+                .instance()
+                .get(&key)
+                .unwrap_or(AdminActionInfo {
                 action_count: 0,
                 last_action_type: None,
                 last_action_timestamp: 0,
