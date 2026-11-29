@@ -5,6 +5,9 @@ milestone-based mortgages and distributes interest through a senior/junior
 yield waterfall. Source is in [`src/`](src/); error codes are in
 [`../../ERROR_CODES.md`](../../ERROR_CODES.md).
 
+Public transaction amount validation is audited in
+[`../AMOUNT_VALIDATION.md`](../AMOUNT_VALIDATION.md).
+
 ```bash
 cd contracts
 cargo test -p lending-pool
