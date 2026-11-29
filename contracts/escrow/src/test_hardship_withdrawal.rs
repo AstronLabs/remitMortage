@@ -169,6 +169,6 @@ fn test_normal_penalty_withdrawal_path_is_unaffected_by_hardship_feature() {
     // (5% per base_config), exactly as it did before this feature existed —
     // no hardship request was ever filed for this goal.
     let refund = client.withdraw(&borrower, &goal_id);
-    let expected_penalty = (deposit_amount * 500) / 10_000;
+    let expected_penalty = round_up_div(deposit_amount * 500, 10_000);
     assert_eq!(refund, deposit_amount - expected_penalty);
 }
