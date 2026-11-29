@@ -10,6 +10,14 @@ cd contracts
 cargo test -p lending-pool
 ```
 
+## Administrator activity
+
+`get_admin_action_info()` returns the total number of successful
+admin-authorized state-changing calls, the most recent call's function name,
+and its ledger timestamp in seconds. Initialization is counted as the first
+admin action. Failed calls do not change the record because their transaction
+state is rolled back.
+
 ## Upgrade dry run
 
 Run this **before proposing an upgrade**. Unit tests only see fresh state, so a
