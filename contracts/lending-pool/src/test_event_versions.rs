@@ -11,7 +11,7 @@
 use super::*;
 use crate::events::EMIT_LEGACY_EVENTS;
 use crate::test_support::{funded, setup, Pool};
-use soroban_sdk::{testutils::Events as _, xdr::ScVal, BytesN, Env, TryFromVal};
+use soroban_sdk::{testutils::Events as _, xdr::ScVal, BytesN, Env, TryFromVal, Val, Vec};
 
 const UNIT: i128 = 1_0000000;
 const CURRENT_VERSION: u32 = 1;
@@ -40,7 +40,13 @@ fn assert_events_versioned(env: &Env, pool: &Pool<'_>) -> u32 {
         let (_, topics, data) = all.get(mine.get(n).unwrap()).unwrap();
         let version = u32::try_from_val(env, &topics.last().unwrap())
             .expect("the last topic of every event is its schema version");
-        assert_eq!(version, CURRENT_VERSION);
+        let event_name = Symbol::try_from_val(env, &topics.get(0).unwrap()).unwrap();
+        let expected_version = if event_name == Symbol::new(env, "repay") {
+            2
+        } else {
+            CURRENT_VERSION
+        };
+        assert_eq!(version, expected_version);
 
         if EMIT_LEGACY_EVENTS {
             let (_, legacy_topics, legacy_data) = all.get(mine.get(n + 1).unwrap()).unwrap();
@@ -51,7 +57,23 @@ fn assert_events_versioned(env: &Env, pool: &Pool<'_>) -> u32 {
                     scval(env, &legacy_topics.get(i).unwrap())
                 );
             }
-            assert_eq!(scval(env, &data), scval(env, &legacy_data));
+            if event_name == Symbol::new(env, "repay") {
+                let versioned_data = Vec::<Val>::try_from_val(env, &data).unwrap();
+                let legacy_data = Vec::<Val>::try_from_val(env, &legacy_data).unwrap();
+                assert_eq!(versioned_data.len(), legacy_data.len() + 1);
+                for i in 0..4 {
+                    assert_eq!(
+                        scval(env, &versioned_data.get(i).unwrap()),
+                        scval(env, &legacy_data.get(i).unwrap())
+                    );
+                }
+                assert_eq!(
+                    scval(env, &versioned_data.last().unwrap()),
+                    scval(env, &legacy_data.last().unwrap())
+                );
+            } else {
+                assert_eq!(scval(env, &data), scval(env, &legacy_data));
+            }
         }
         checked += 1;
         n += step;

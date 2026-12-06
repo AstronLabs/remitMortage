@@ -109,12 +109,12 @@ Every event follows the naming convention in
 | lending-pool | `oracle_set` | topics[] data(value)[oracle] v1 |
 | lending-pool | `orig_fee_set` | topics[] data(tuple)[previous_bps, new_bps] v1 |
 | lending-pool | `pay_quote` | topics[] data(tuple)[loan_id, quoted_amount, expires_ledger, loan_seq] v1 |
-| lending-pool | `pay_quote/used` | topics["used"] data(tuple)[loan_id, amount, loan_seq] v1 |
+| lending-pool | `pay_quote/used` | topics["used"] data(tuple)[loan_id, quoted_amount, loan_seq] v1 |
 | lending-pool | `perm_mode` | topics[] data(value)[enabled] v1 |
 | lending-pool | `phase_tr` | topics[loan_id] data(tuple)[LoanPhase::Amortizing as u32, monthly_amount, loan_seq] v1 |
 | lending-pool | `pool_paused` | topics[] data(tuple)[admin, env.ledger().sequence()] v1 |
 | lending-pool | `pool_unpaused` | topics[] data(tuple)[admin, env.ledger().sequence()] v1 |
-| lending-pool | `prepay_closed` | topics[] data(tuple)[loan_id, waived, prepayment_penalty, loan_seq] v1 |
+| lending-pool | `prepay_closed` | topics[] data(tuple)[loan_id, false, fee, loan_seq] v1<br>topics[] data(tuple)[loan_id, waived, prepayment_penalty, loan_seq] v1 |
 | lending-pool | `prepay_penalty` | topics[] data(tuple)[loan_id, borrower, penalty, loan_seq] v1 |
 | lending-pool | `prepay_waiver_set` | topics[] data(tuple)[previous, ledgers] v1 |
 | lending-pool | `principal_paid` | topics[] data(tuple)[borrower, loan_id, amount, remaining_principal, outstanding_debt, loan_seq] v1 |
@@ -127,7 +127,7 @@ Every event follows the naming convention in
 | lending-pool | `refi_requested` | topics[] data(tuple)[loan_id, new_interest_rate_bps, new_duration_months, lock_expiry_ledger, loan_seq] v1 |
 | lending-pool | `refinance_fee` | topics[loan_id] data(tuple)[fee, pool_fee, treasury_fee, loan_seq] v1 |
 | lending-pool | `refund` | topics[] data(tuple)[loan_id, amount, loan_seq] v1 |
-| lending-pool | `repay` | topics[] data(tuple)[borrower, loan_id, amount, 0i128, loan_seq] v1<br>topics[] data(tuple)[borrower, loan_id, amount, remaining - amount, loan_seq] v1 |
+| lending-pool | `repay` | topics[] data(tuple)[borrower, loan_id, amount, 0i128, reference, loan_seq] v2<br>topics[] data(tuple)[borrower, loan_id, amount, remaining - amount, reference, loan_seq] v2 |
 | lending-pool | `rpy_cap` | topics[] data(tuple)[cap] v1 |
 | lending-pool | `rst_appr` | topics[] data(tuple)[loan_id, loan_seq] v1 |
 | lending-pool | `rst_cncl` | topics[] data(tuple)[loan_id, loan_seq] v1 |
