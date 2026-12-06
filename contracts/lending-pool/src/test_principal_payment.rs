@@ -167,7 +167,10 @@ fn test_clearing_the_whole_debt_cannot_dodge_the_prepayment_penalty() {
     // Schedule still has installments outstanding, so it was an early close.
     assert_eq!(
         pool.client.get_total_prepayment_penalties(),
-        PRINCIPAL * PREPAYMENT_PENALTY_BPS as i128 / BPS_SCALE as i128
+        round_up_div(
+            PRINCIPAL * PREPAYMENT_PENALTY_BPS as i128,
+            BPS_SCALE as i128
+        )
     );
     assert!(has_event(&env, "prepay_closed"));
 }

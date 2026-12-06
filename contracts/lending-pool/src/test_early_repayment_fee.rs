@@ -64,13 +64,22 @@ fn setup(env: &Env) -> Fixture<'_> {
 
 /// Originates and disburses a `PRINCIPAL` loan for a fresh, funded borrower.
 fn originate(env: &Env, f: &Fixture<'_>, seed: u8) -> (Address, BytesN<32>) {
+    originate_with_principal(env, f, seed, PRINCIPAL)
+}
+
+fn originate_with_principal(
+    env: &Env,
+    f: &Fixture<'_>,
+    seed: u8,
+    principal: i128,
+) -> (Address, BytesN<32>) {
     let borrower = Address::generate(env);
-    StellarAssetClient::new(env, &f.token).mint(&borrower, &(PRINCIPAL * 5));
+    StellarAssetClient::new(env, &f.token).mint(&borrower, &(principal * 5));
     let loan_id = BytesN::from_array(env, &[seed; 32]);
-    f.client.request_loan(&borrower, &loan_id, &PRINCIPAL);
+    f.client.request_loan(&borrower, &loan_id, &principal);
     f.client.approve_loan(&loan_id);
     f.client.add_contractor(&borrower);
-    f.client.disburse(&loan_id, &borrower, &PRINCIPAL);
+    f.client.disburse(&loan_id, &borrower, &principal);
     (borrower, loan_id)
 }
 
@@ -87,7 +96,7 @@ fn quoted_fee(f: &Fixture<'_>, loan_id: &BytesN<32>) -> i128 {
 }
 
 fn fee_at(bps: u32) -> i128 {
-    PRINCIPAL * bps as i128 / BPS_SCALE as i128
+    round_up_div(PRINCIPAL * bps as i128, BPS_SCALE as i128)
 }
 
 #[test]
@@ -204,6 +213,23 @@ fn test_fee_changes_exactly_on_the_band_boundaries() {
     assert_eq!(quoted_fee(&f, &loan_id), fee_at(SCHEDULE.1));
     at_age(&env, &f, &loan_id, 2 * YEAR);
     assert_eq!(quoted_fee(&f, &loan_id), fee_at(SCHEDULE.2));
+}
+
+#[test]
+fn collected_prepayment_fee_rounds_up_on_a_remainder() {
+    let env = Env::default();
+    let f = setup(&env);
+    f.client.set_early_repayment_fee_schedule(&1, &1, &1);
+    let principal = PRINCIPAL + 1;
+    let (borrower, loan_id) = originate_with_principal(&env, &f, 9, principal);
+    let token = TokenClient::new(&env, &f.token);
+    let treasury_before = token.balance(&f.treasury);
+    let payoff = f.client.quote_payoff(&loan_id);
+    let expected_fee = round_up_div(principal, BPS_SCALE as i128);
+
+    assert_eq!(f.client.get_payoff_quote_fee(&loan_id), expected_fee);
+    f.client.payoff_with_quote(&borrower, &loan_id, &payoff);
+    assert_eq!(token.balance(&f.treasury) - treasury_before, expected_fee);
 }
 
 #[test]
