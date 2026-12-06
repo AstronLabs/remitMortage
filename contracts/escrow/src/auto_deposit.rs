@@ -61,9 +61,7 @@ impl EscrowContract {
         Self::check_not_paused(&env)?;
         Self::check_whitelist(&env, &borrower)?;
 
-        if amount <= 0 {
-            return Err(EscrowError::InvalidAmount);
-        }
+        Self::validate_positive_amount(amount)?;
         if interval_ledgers == 0 {
             return Err(EscrowError::InvalidAutoDepositInterval);
         }

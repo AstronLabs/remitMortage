@@ -10,6 +10,10 @@ mod storage_key_check;
 #[cfg(test)]
 mod test_storage_keys;
 
+#[allow(dead_code)]
+#[path = "../../amount_validation.rs"]
+mod amount_validation;
+
 mod errors;
 mod events;
 mod types;
@@ -1919,7 +1923,7 @@ impl LendingPoolContract {
         scope: Symbol,
         cap: i128,
     ) -> Result<(), PoolError> {
-        if cap < 0 {
+        if amount_validation::validate_non_negative(cap).is_err() {
             return Err(PoolError::InvalidAmount);
         }
         let now = env.ledger().sequence();
@@ -2682,18 +2686,11 @@ impl LendingPoolContract {
         Self::check_whitelist(&env, &investor)?;
         investor.require_auth();
         Self::non_reentrant(&env, || {
-            if amount <= 0 {
-                return Err(PoolError::InvalidAmount);
-            }
-
             let config = Self::read_config(&env)?;
-
             // Dust guard. Checked before the token transfer and before any storage
             // write, so a rejected deposit leaves the pool exactly as it was.
             // A configured minimum of 0 disables the floor.
-            if config.min_deposit_amount > 0 && amount < config.min_deposit_amount {
-                return Err(PoolError::DepositBelowMinimum);
-            }
+            Self::validate_deposit_amount(amount, config.min_deposit_amount)?;
 
             // Deposit cooldown guard.  When `deposit_cooldown_ledgers > 0`,
             // an investor must wait at least that many ledgers since their
@@ -3034,15 +3031,8 @@ impl LendingPoolContract {
         Self::check_whitelist(&env, &investor)?;
         investor.require_auth();
         Self::non_reentrant(&env, || {
-            if amount <= 0 {
-                return Err(PoolError::InvalidAmount);
-            }
-
             let config = Self::read_config(&env)?;
-
-            if config.min_deposit_amount > 0 && amount < config.min_deposit_amount {
-                return Err(PoolError::DepositBelowMinimum);
-            }
+            Self::validate_deposit_amount(amount, config.min_deposit_amount)?;
 
             let token = Self::token_client(&env, &config.token);
             token.transfer(&investor, &env.current_contract_address(), &amount);
@@ -3209,9 +3199,7 @@ impl LendingPoolContract {
         Self::check_not_paused(&env)?;
         from.require_auth();
 
-        if amount <= 0 {
-            return Err(PoolError::InvalidAmount);
-        }
+        Self::validate_positive_amount(amount)?;
 
         let config = Self::read_config(&env)?;
 
@@ -3371,10 +3359,11 @@ impl LendingPoolContract {
         escrow_origin: Option<Address>,
         term_months: u32,
     ) -> Result<(), PoolError> {
-        Self::check_utilization_not_auto_paused(env)?;
-        if principal <= 0 || term_months == 0 {
+        Self::validate_positive_amount(principal)?;
+        if term_months == 0 {
             return Err(PoolError::InvalidAmount);
         }
+        Self::check_utilization_not_auto_paused(env)?;
 
         // A borrower whose last request was rejected or cancelled must wait
         // out the cooldown before asking again.
@@ -4466,9 +4455,6 @@ impl LendingPoolContract {
         amount: i128,
     ) -> Result<(), PoolError> {
         Self::check_not_paused(&env)?;
-        if amount <= 0 {
-            return Err(PoolError::InvalidAmount);
-        }
 
         let config = Self::read_config(&env)?;
         Self::authorize_admin_action(&env, &config.admin, "disburse");
@@ -4631,13 +4617,20 @@ impl LendingPoolContract {
         let config = Self::read_config(&env)?;
         Self::authorize_admin_action(&env, &config.admin, "batch_disburse");
 
+        for i in 0..requests.len() {
+            let item = requests.get_unchecked(i);
+            if item.amount == 0 {
+                Self::validate_positive_amount(item.amount)?;
+            }
+        }
+
         let mut success_count: u32 = 0;
         let len = requests.len();
 
         for i in 0..len {
             let item = requests.get_unchecked(i);
 
-            if item.amount <= 0 {
+            if item.amount < 0 {
                 emit_event(&env, 1, (Symbol::new(&env, "batch_skip"), item.loan_id.clone()),
                     symbol_short!("amt_inval"),);
                 continue;
@@ -4811,9 +4804,7 @@ impl LendingPoolContract {
     ) -> Result<(), PoolError> {
         Self::check_not_paused(&env)?;
 
-        if amount <= 0 {
-            return Err(PoolError::InvalidAmount);
-        }
+        Self::validate_positive_amount(amount)?;
 
         let config = Self::read_config(&env)?;
         Self::authorize_admin_action(&env, &config.admin, "refund_milestone_dispute");
@@ -4946,9 +4937,7 @@ impl LendingPoolContract {
         // Validate the whole batch before moving anything.
         for i in 0..len {
             let item = entries.get_unchecked(i);
-            if item.amount <= 0 {
-                return Err(BatchRepayError::InvalidAmount);
-            }
+            Self::validate_positive_amount(item.amount).map_err(Self::batch_repay_error)?;
             for j in 0..i {
                 if entries.get_unchecked(j).loan_id == item.loan_id {
                     return Err(BatchRepayError::DuplicateLoan);
@@ -5042,9 +5031,7 @@ impl LendingPoolContract {
         asset: Address,
         asset_amount: i128,
     ) -> Result<(), PoolError> {
-        if asset_amount <= 0 {
-            return Err(PoolError::InvalidAmount);
-        }
+        Self::validate_positive_amount(asset_amount)?;
         let record: RepaymentAssetRecord = env
             .storage()
             .persistent()
@@ -5055,9 +5042,7 @@ impl LendingPoolContract {
         let config = Self::read_config(&env)?;
         let pool_decimals = Self::token_client(&env, &config.token).decimals();
         let credited = Self::convert_to_pool_units(asset_amount, record.decimals, pool_decimals)?;
-        if credited <= 0 {
-            return Err(PoolError::InvalidAmount);
-        }
+        Self::validate_positive_amount(credited)?;
         // Exactly what the credited amount is worth in the asset: no dust.
         let to_pull = Self::convert_from_pool_units(credited, record.decimals, pool_decimals)?;
 
@@ -5134,9 +5119,7 @@ impl LendingPoolContract {
         funded: bool,
         reference: Option<soroban_sdk::String>,
     ) -> Result<(), PoolError> {
-        if amount <= 0 {
-            return Err(PoolError::InvalidAmount);
-        }
+        Self::validate_positive_amount(amount)?;
 
         let config = Self::read_config(&env)?;
         let mut loan = Self::read_loan(&env, &loan_id)?;
@@ -5645,9 +5628,7 @@ impl LendingPoolContract {
         Self::check_function_not_paused(&env, PauseGroup::Repayments)?;
         borrower.require_auth();
 
-        if amount <= 0 {
-            return Err(PoolError::InvalidAmount);
-        }
+        Self::validate_positive_amount(amount)?;
 
         let config = Self::read_config(&env)?;
         let mut loan = Self::read_loan(&env, &loan_id)?;
@@ -5770,9 +5751,7 @@ impl LendingPoolContract {
     ) -> Result<(), PoolError> {
         Self::check_function_not_paused(&env, PauseGroup::Repayments)?;
         borrower.require_auth();
-        if amount <= 0 {
-            return Err(PoolError::InvalidAmount);
-        }
+        Self::validate_positive_amount(amount)?;
         let config = Self::read_config(&env)?;
         let mut loan = Self::read_loan(&env, &loan_id)?;
         if loan.status != LoanStatus::Approved {
@@ -5829,9 +5808,7 @@ impl LendingPoolContract {
         asset_class: Symbol,
     ) -> Result<(), PoolError> {
         Self::check_not_paused(&env)?;
-        if initial_collateral <= 0 {
-            return Err(PoolError::InvalidAmount);
-        }
+        Self::validate_positive_amount(initial_collateral)?;
         let config = Self::read_config(&env)?;
         Self::authorize_admin_action(&env, &config.admin, "set_loan_collateral");
 
@@ -6031,9 +6008,7 @@ impl LendingPoolContract {
         amount: i128,
     ) -> Result<u32, PoolError> {
         Self::check_not_paused(&env)?;
-        if amount <= 0 {
-            return Err(PoolError::InvalidAmount);
-        }
+        Self::validate_positive_amount(amount)?;
         from.require_auth();
 
         let loan = Self::read_loan(&env, &loan_id)?;
@@ -6254,7 +6229,7 @@ impl LendingPoolContract {
         let config = Self::read_config(&env)?;
         Self::authorize_admin_action(&env, &config.admin, "set_keeper_reward");
 
-        if reward_bps > BPS_SCALE || reward_cap < 0 {
+        if reward_bps > BPS_SCALE || amount_validation::validate_non_negative(reward_cap).is_err() {
             return Err(PoolError::InvalidAmount);
         }
 
@@ -6486,9 +6461,7 @@ impl LendingPoolContract {
         let config = Self::read_config(&env)?;
         Self::authorize_admin_action(&env, &config.admin, "recover_default");
 
-        if recovered_amount <= 0 {
-            return Err(PoolError::InvalidAmount);
-        }
+        Self::validate_positive_amount(recovered_amount)?;
 
         let loan = Self::read_loan(&env, &loan_id)?;
         if loan.status != LoanStatus::Defaulted {
@@ -6556,7 +6529,8 @@ impl LendingPoolContract {
         Self::check_not_paused(&env)?;
         from.require_auth();
 
-        if amount <= 0 || from == to {
+        Self::validate_positive_amount(amount)?;
+        if from == to {
             return Err(PoolError::InvalidAmount);
         }
 
@@ -6618,9 +6592,7 @@ impl LendingPoolContract {
         Self::check_whitelist_for_withdrawal(&env, &investor)?;
         investor.require_auth();
         Self::non_reentrant(&env, || {
-            if amount <= 0 {
-                return Err(PoolError::InvalidAmount);
-            }
+            Self::validate_positive_amount(amount)?;
 
             let mut record = Self::read_investor(&env, &investor);
             if record.deposited < amount {
@@ -7477,12 +7449,16 @@ impl LendingPoolContract {
     /// Preview the fee breakdown for a hypothetical withdrawal amount.
     ///
     /// Returns (gross_amount, fee_amount, net_amount, fee_bps, utilization_bps).
-    pub fn preview_withdrawal_fee(env: Env, amount: i128) -> (i128, i128, i128, u32, u32) {
+    pub fn preview_withdrawal_fee(
+        env: Env,
+        amount: i128,
+    ) -> Result<(i128, i128, i128, u32, u32), PoolError> {
+        Self::validate_positive_amount(amount)?;
         let utilization_bps = Self::calculate_utilization(&env);
         let fee_bps = Self::calculate_withdrawal_fee_bps(utilization_bps);
         let fee_amount = Self::calculate_fee_amount(amount, fee_bps);
         let net_amount = amount - fee_amount;
-        (amount, fee_amount, net_amount, fee_bps, utilization_bps)
+        Ok((amount, fee_amount, net_amount, fee_bps, utilization_bps))
     }
 
     /// Returns the total withdrawal fees collected and routed to treasury.
@@ -8288,6 +8264,7 @@ impl LendingPoolContract {
         amount: i128,
     ) -> Result<(), PoolError> {
         Self::check_not_paused(&env)?;
+        Self::validate_positive_amount(amount)?;
 
         let config = Self::read_config(&env)?;
         Self::authorize_admin_action(&env, &config.admin, "inject_emergency_liquidity");
@@ -8306,11 +8283,6 @@ impl LendingPoolContract {
         // ── Insurance pool must be wired up ───────────────────────────────
         let insurance: Address =
             Self::read_insurance_pool(&env).ok_or(PoolError::InsurancePoolNotSet)?;
-
-        // ── Validate amount ───────────────────────────────────────────────
-        if amount <= 0 {
-            return Err(PoolError::InvalidAmount);
-        }
 
         // ── Reserve-percentage cap ────────────────────────────────────────
         // Checked before the cross-contract call so a capped-out request is
@@ -8968,7 +8940,7 @@ impl LendingPoolContract {
         let mut config = Self::read_config(&env)?;
         Self::authorize_admin_action(&env, &config.admin, "set_min_deposit_amount");
 
-        if amount < 0 {
+        if amount_validation::validate_non_negative(amount).is_err() {
             return Err(PoolError::InvalidAmount);
         }
 
@@ -9039,7 +9011,7 @@ impl LendingPoolContract {
         let config = Self::read_config(&env)?;
         Self::authorize_admin_action(&env, &config.admin, "set_borrower_exposure_cap");
 
-        if max_amount < 0 || max_bps > BPS_SCALE {
+        if amount_validation::validate_non_negative(max_amount).is_err() || max_bps > BPS_SCALE {
             return Err(PoolError::InvalidAmount);
         }
 
@@ -9175,7 +9147,7 @@ impl LendingPoolContract {
         let mut config = Self::read_config(&env)?;
         Self::authorize_admin_action(&env, &config.admin, "set_max_single_withdrawal");
 
-        if amount < 0 {
+        if amount_validation::validate_non_negative(amount).is_err() {
             return Err(PoolError::InvalidAmount);
         }
 
@@ -9240,7 +9212,8 @@ impl LendingPoolContract {
         env: Env,
         investor: Address,
         amount: i128,
-    ) -> (i128, i128, i128, u32, u32) {
+    ) -> Result<(i128, i128, i128, u32, u32), PoolError> {
+        Self::validate_positive_amount(amount)?;
         let utilization_bps = Self::calculate_utilization(&env);
         let base_fee_bps = Self::calculate_withdrawal_fee_bps(utilization_bps);
         let effective_fee_bps = match Self::read_config(&env) {
@@ -9256,13 +9229,13 @@ impl LendingPoolContract {
         };
         let fee_amount = Self::calculate_fee_amount(amount, effective_fee_bps);
         let net_amount = amount - fee_amount;
-        (
+        Ok((
             amount,
             fee_amount,
             net_amount,
             effective_fee_bps,
             utilization_bps,
-        )
+        ))
     }
 
     // ── Payoff Quote Lock (#743) ────────────────────────────────────────
@@ -10044,9 +10017,7 @@ impl LendingPoolContract {
         let config = Self::read_config(&env)?;
         Self::authorize_admin_action(&env, &config.admin, "open_credit_line");
 
-        if approved_limit <= 0 {
-            return Err(PoolError::InvalidAmount);
-        }
+        Self::validate_positive_amount(approved_limit)?;
         if Self::read_credit_line(&env, &borrower).is_some() {
             return Err(PoolError::CreditLineAlreadyExists);
         }
@@ -10090,9 +10061,7 @@ impl LendingPoolContract {
     /// (`InsufficientLiquidity`).
     pub fn draw_credit(env: Env, borrower: Address, amount: i128) -> Result<(), PoolError> {
         Self::check_not_paused(&env)?;
-        if amount <= 0 {
-            return Err(PoolError::InvalidAmount);
-        }
+        Self::validate_positive_amount(amount)?;
         borrower.require_auth();
 
         let config = Self::read_config(&env)?;
@@ -10149,9 +10118,7 @@ impl LendingPoolContract {
     /// explicitly (`OverPayment`) rather than silently capping the payment.
     pub fn repay_credit(env: Env, borrower: Address, amount: i128) -> Result<(), PoolError> {
         Self::check_not_paused(&env)?;
-        if amount <= 0 {
-            return Err(PoolError::InvalidAmount);
-        }
+        Self::validate_positive_amount(amount)?;
         borrower.require_auth();
 
         let config = Self::read_config(&env)?;
