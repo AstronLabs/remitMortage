@@ -10,13 +10,13 @@ cd contracts
 cargo test -p lending-pool
 ```
 
-## Administrator activity
+## Fee rounding
 
-`get_admin_action_info()` returns the total number of successful
-admin-authorized state-changing calls, the most recent call's function name,
-and its ledger timestamp in seconds. Initialization is counted as the first
-admin action. Failed calls do not change the record because their transaction
-state is rolled back.
+Fee amounts collected by the lending pool or escrow round up when integer
+division has a remainder, so fractional stroops are not lost to the payer.
+Fees paid by either contract from its existing balance round down. Percentage
+caps and fee payout shares also round down so configured ceilings are not
+exceeded. This rule applies to fee and penalty calculations in both contracts.
 
 ## Upgrade dry run
 

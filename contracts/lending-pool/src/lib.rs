@@ -87,6 +87,9 @@ mod test_pause_guardian;
 mod test_closing_statement;
 
 #[cfg(test)]
+mod test_fee_rounding;
+
+#[cfg(test)]
 mod test_loan_summaries;
 
 #[cfg(test)]
@@ -151,7 +154,10 @@ fn premium_for(amount: i128) -> i128 {
     if amount <= 0 {
         return 0;
     }
-    amount.saturating_mul(INSURANCE_PREMIUM_FEE_BPS) / INSURANCE_BPS_SCALE
+    round_up_div(
+        amount.saturating_mul(INSURANCE_PREMIUM_FEE_BPS),
+        INSURANCE_BPS_SCALE,
+    )
 }
 
 /// Hard ceiling on the number of summaries `get_loan_summaries` returns in a
@@ -205,6 +211,15 @@ const DEFAULT_OVERDUE_LEDGERS: u32 = 3 * LEDGERS_PER_MONTH; // ~90 days past due
 // ── Dynamic Fee Structure Constants ──────────────────────────────────
 /// Basis points scale (10000 = 100%).
 const BPS_SCALE: u32 = 10_000;
+
+fn round_up_div(numerator: i128, denominator: i128) -> i128 {
+    let quotient = numerator / denominator;
+    if numerator % denominator > 0 {
+        quotient.saturating_add(1)
+    } else {
+        quotient
+    }
+}
 /// Origination fees may not exceed 100% of a disbursement.
 const MAX_ORIGINATION_FEE_BPS: u32 = BPS_SCALE;
 /// Application fees may not exceed 100% of the requested principal.
@@ -630,6 +645,13 @@ impl LendingPoolContract {
             .unwrap_or(100u32)
     }
 
+    fn calculate_extension_fee(outstanding_debt: i128, fee_bps: u32) -> i128 {
+        if outstanding_debt <= 0 || fee_bps == 0 {
+            return 0;
+        }
+        round_up_div(outstanding_debt * fee_bps as i128, BPS_SCALE as i128)
+    }
+
     // ── Interest-Only Intro Storage Helpers ──────────────────────────────
 
     fn read_loan_intro_config(env: &Env, loan_id: &BytesN<32>) -> Option<LoanIntroConfig> {
@@ -660,7 +682,10 @@ impl LendingPoolContract {
         if interest <= 0 || config.fee_switch_bps == 0 {
             return (0, interest.max(0));
         }
-        let fee = (interest * config.fee_switch_bps as i128) / BPS_SCALE as i128;
+        let fee = round_up_div(
+            interest * config.fee_switch_bps as i128,
+            BPS_SCALE as i128,
+        );
         (fee, interest - fee)
     }
 
@@ -673,10 +698,12 @@ impl LendingPoolContract {
         if config.origination_fee_bps > MAX_ORIGINATION_FEE_BPS {
             return Err(PoolError::FeeTooHigh);
         }
-        let fee = principal
-            .checked_mul(config.origination_fee_bps as i128)
-            .ok_or(PoolError::InvalidAmount)?
-            / BPS_SCALE as i128;
+        let fee = round_up_div(
+            principal
+                .checked_mul(config.origination_fee_bps as i128)
+                .ok_or(PoolError::InvalidAmount)?,
+            BPS_SCALE as i128,
+        );
         Ok((fee, principal - fee))
     }
 
@@ -714,10 +741,12 @@ impl LendingPoolContract {
         if principal <= 0 || config.application_fee_bps == 0 {
             return Ok(0);
         }
-        Ok(principal
-            .checked_mul(config.application_fee_bps as i128)
-            .ok_or(PoolError::InvalidAmount)?
-            / BPS_SCALE as i128)
+        Ok(round_up_div(
+            principal
+                .checked_mul(config.application_fee_bps as i128)
+                .ok_or(PoolError::InvalidAmount)?,
+            BPS_SCALE as i128,
+        ))
     }
 
     /// Refund the escrowed application fee for `loan_id` to `borrower`.
@@ -902,8 +931,9 @@ impl LendingPoolContract {
         }
         let remaining_principal = (loan.principal - loan.repaid).max(0);
         let age = env.ledger().sequence().saturating_sub(loan.created_ledger);
-        let bps = Self::early_fee_bps_for_age(&Self::read_loan_early_fee_schedule(env, loan_id), age);
-        (remaining_principal * bps as i128) / BPS_SCALE as i128
+        let bps =
+            Self::early_fee_bps_for_age(&Self::read_loan_early_fee_schedule(env, loan_id), age);
+        round_up_div(remaining_principal * bps as i128, BPS_SCALE as i128)
     }
 
     /// Whether closing the loan on this payment counts as *early*.
@@ -1711,7 +1741,10 @@ impl LendingPoolContract {
 
     /// Calculate the fee amount for a given withdrawal amount and fee rate.
     fn calculate_fee_amount(amount: i128, fee_bps: u32) -> i128 {
-        (amount * fee_bps as i128) / BPS_SCALE as i128
+        if amount <= 0 || fee_bps == 0 {
+            return 0;
+        }
+        round_up_div(amount * fee_bps as i128, BPS_SCALE as i128)
     }
 
     /// Returns `true` when the investor's holding duration exempts the
@@ -1958,10 +1991,12 @@ impl LendingPoolContract {
             None => return uncapped,
         };
         let fee_for_days = |days: u32| -> i128 {
-            installment
-                .saturating_mul(daily_bps as i128)
-                .saturating_mul(days as i128)
-                / BPS_SCALE as i128
+            round_up_div(
+                installment
+                    .saturating_mul(daily_bps as i128)
+                    .saturating_mul(days as i128),
+                BPS_SCALE as i128,
+            )
         };
         let full_periods = overdue_ledgers / LEDGERS_PER_MONTH;
         let days_per_period = LEDGERS_PER_MONTH / LEDGERS_PER_DAY;
@@ -4046,11 +4081,7 @@ impl LendingPoolContract {
         // Charge one-time extension fee (basis points of outstanding debt) routed to treasury
         let config = Self::read_config(&env)?;
         let fee_bps = Self::read_extension_fee_bps(&env);
-        let fee = if fee_bps > 0 && loan.outstanding_debt > 0 {
-            (loan.outstanding_debt * fee_bps as i128) / BPS_SCALE as i128
-        } else {
-            0i128
-        };
+        let fee = Self::calculate_extension_fee(loan.outstanding_debt, fee_bps);
 
         if fee > 0 {
             let token = Self::token_client(&env, &config.token);
@@ -4345,15 +4376,19 @@ impl LendingPoolContract {
         let (fee_bps, _, treasury_bps) = Self::get_refinance_fee_config(env.clone());
         // Split the multiplication so even large balances do not overflow.
         let scale = BPS_SCALE as i128;
-        let share = |amount: i128, bps: u32| {
+        let share_floor = |amount: i128, bps: u32| {
             (amount / scale) * bps as i128 + (amount % scale) * bps as i128 / scale
         };
-        let fee = share(loan.outstanding_debt.max(0), fee_bps);
+        let share_ceil = |amount: i128, bps: u32| {
+            (amount / scale) * bps as i128
+                + round_up_div((amount % scale) * bps as i128, scale)
+        };
+        let fee = share_ceil(loan.outstanding_debt.max(0), fee_bps);
         if fee == 0 {
             return Ok(());
         }
 
-        let treasury_fee = share(fee, treasury_bps);
+        let treasury_fee = share_floor(fee, treasury_bps);
         // Assign any rounding remainder to the pool so the full fee is routed.
         let pool_fee = fee - treasury_fee;
         let liquidity = Self::read_total_liquidity(env)
@@ -5157,8 +5192,10 @@ impl LendingPoolContract {
                 let overdue_ledgers = current_ledger - grace_deadline;
                 let days_overdue = (overdue_ledgers / LEDGERS_PER_DAY) + 1;
                 let daily_bps = Self::daily_penalty_bps(&env);
-                let uncapped_penalty =
-                    (sched.monthly_amount * daily_bps as i128 * days_overdue as i128) / 10_000;
+                let uncapped_penalty = round_up_div(
+                    sched.monthly_amount * daily_bps as i128 * days_overdue as i128,
+                    BPS_SCALE as i128,
+                );
                 // Late fees stop at the configured per-period cap, if any.
                 let penalty = Self::apply_late_fee_cap(
                     &env,
@@ -7975,7 +8012,7 @@ impl LendingPoolContract {
             .unwrap_or(0);
         let bps = configured.min(MAX_ASSUMPTION_FEE_BPS) as i128;
         let outstanding = loan.principal.saturating_sub(loan.repaid).max(0);
-        outstanding.saturating_mul(bps) / BPS_SCALE as i128
+        round_up_div(outstanding.saturating_mul(bps), BPS_SCALE as i128)
     }
 
     /// Configure the loan assumption fee, in basis points of the loan's
@@ -10840,7 +10877,7 @@ mod test {
         env.ledger().set_sequence_number(deadline + 300);
 
         let daily_bps = client.get_daily_penalty_bps() as i128;
-        let penalty = sched.monthly_amount * daily_bps * 4 / 10_000;
+        let penalty = round_up_div(sched.monthly_amount * daily_bps * 4, BPS_SCALE as i128);
         assert!(penalty > 0);
 
         // Paying only the installment (without the accrued penalty) is rejected.
@@ -10874,7 +10911,7 @@ mod test {
         env.ledger().set_sequence_number(deadline + 100);
 
         // days_overdue = (100 / 100) + 1 = 2, at the configured 100 bps/day.
-        let penalty = sched.monthly_amount * 100 * 2 / 10_000;
+        let penalty = round_up_div(sched.monthly_amount * 100 * 2, BPS_SCALE as i128);
         let res = client.try_repay(&borrower, &loan_id, &sched.monthly_amount);
         assert_eq!(res.unwrap_err(), Ok(PoolError::InvalidAmount));
         client.repay(&borrower, &loan_id, &(sched.monthly_amount + penalty));
@@ -13894,7 +13931,7 @@ mod test {
     /// The application fee owed on a `principal`-sized application, restating
     /// the contract's own arithmetic so the tests do not hardcode amounts.
     fn app_fee_of(principal: i128) -> i128 {
-        (principal * APP_FEE_BPS as i128) / 10_000
+        round_up_div(principal * APP_FEE_BPS as i128, BPS_SCALE as i128)
     }
 
     /// Everything an application-fee test needs: a client, a token client, a
@@ -16500,6 +16537,13 @@ mod test {
             let (borrower, loan_id, client) = setup_refinanceable_loan(&env, 50);
             let config = client.get_pool_config();
             let token = token::Client::new(&env, &config.token);
+            let debt = client.get_loan_info(&loan_id).outstanding_debt;
+            let adjustment = (debt % 100 - 1).rem_euclid(100);
+            if adjustment > 0 {
+                client.pay_principal(&borrower, &loan_id, &adjustment);
+            }
+            let debt = client.get_loan_info(&loan_id).outstanding_debt;
+            assert_eq!(debt % 100, 1);
             let pool_before = token.balance(&client.address);
             let treasury_before = token.balance(&config.treasury_address);
             let borrower_before = token.balance(&borrower);
@@ -16509,7 +16553,7 @@ mod test {
             client.request_refinance(&loan_id, &500, &12);
             client.execute_refinance(&loan_id);
 
-            let fee = client.get_loan_info(&loan_id).outstanding_debt / 100;
+            let fee = round_up_div(debt, 100);
             assert!(fee > 0);
             let treasury_fee = fee * treasury_bps as i128 / 10_000;
             let pool_fee = fee - treasury_fee;
@@ -17307,7 +17351,10 @@ mod test {
 
     /// The standard penalty owed on a prepayment of `amount`.
     fn expected_penalty(amount: i128) -> i128 {
-        (amount * PREPAYMENT_PENALTY_BPS as i128) / BPS_SCALE as i128
+        round_up_div(
+            amount * PREPAYMENT_PENALTY_BPS as i128,
+            BPS_SCALE as i128,
+        )
     }
 
     /// The feature at its best: a long-standing escrow relationship clears the
