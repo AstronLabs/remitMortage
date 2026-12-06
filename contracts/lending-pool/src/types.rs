@@ -1,7 +1,16 @@
 // Copyright (c) 2026 RemitMortgage Protocol Contributors
 // SPDX-License-Identifier: MIT
 
-use soroban_sdk::{contracttype, Address, BytesN, Symbol};
+use soroban_sdk::{contracttype, Address, BytesN, String, Symbol};
+
+/// Count and metadata for successful state-changing administrator operations.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct AdminActionInfo {
+    pub action_count: u64,
+    pub last_action_type: Option<String>,
+    pub last_action_timestamp: u64,
+}
 
 /// Pending upgrade proposal (used when upgrade_delay_ledgers > 0).
 #[contracttype]

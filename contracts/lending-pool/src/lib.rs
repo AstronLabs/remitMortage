@@ -87,6 +87,9 @@ mod test_pause_guardian;
 mod test_closing_statement;
 
 #[cfg(test)]
+mod test_fee_rounding;
+
+#[cfg(test)]
 mod test_loan_summaries;
 
 #[cfg(test)]
@@ -94,6 +97,10 @@ mod test_loan_event_seq;
 
 #[cfg(test)]
 mod test_event_versions;
+
+#[cfg(test)]
+mod test_admin_action_counter;
+
 mod test_principal_payment;
 
 #[cfg(test)]
@@ -115,17 +122,17 @@ mod test_request_cooldown;
 mod test_repayment_reference;
 
 pub use crate::errors::{BatchRepayError, LoanAssumptionError, PoolError, RateAdjustmentError};
-use crate::events::{emit_event, emit_event_with_legacy};
+use crate::events::emit_event;
 pub use crate::types::{
-    BatchDisburseItem, BatchRepayItem, BorrowRateCurve, CreditLine, DailyRepaymentWindow, DataKey, DepositGraceLot,
-    EarlyRepaymentFeeSchedule,
-    FeatureKey, HalvingInfo, InvestorLockupPosition, InvestorRecord, LoanAssumptionRequest,
+    AdminActionInfo, BatchDisburseItem, BatchRepayItem, BorrowRateCurve, CreditLine,
+    DailyRepaymentWindow, DataKey, DepositGraceLot, EarlyRepaymentFeeSchedule, FeatureKey,
+    HalvingInfo, InvestorLockupPosition, InvestorRecord, LoanAssumptionRequest,
     LoanClosingStatement, LoanCollateralRecord, LoanIntroConfig, LoanOriginTerms, LoanPhase,
     LoanPortabilitySnapshot, LoanRecord, LoanStatus, LoanSummary, LoanSummaryPage, LockupTier,
     PauseGroup, PayoffQuote, PendingCapChange, PendingHaircutChange, PendingRateCurveChange,
-    PendingUpgradeRecord, PendingWindDown, PoolConfig, PoolExtKey, PoolHealth, ProofOfReserves, RiskTier,
-    RepaymentAssetRecord, RepaymentSchedule, RestructureProposal, ScheduleView, Tranche, TrancheInfo, WindDownStatus,
-    YieldMode,
+    PendingUpgradeRecord, PendingWindDown, PoolConfig, PoolExtKey, PoolHealth, ProofOfReserves,
+    RepaymentAssetRecord, RepaymentSchedule, RestructureProposal, RiskTier, ScheduleView, Tranche,
+    TrancheInfo, WindDownStatus, YieldMode,
 };
 use soroban_sdk::xdr::ToXdr;
 use soroban_sdk::{
@@ -150,7 +157,10 @@ fn premium_for(amount: i128) -> i128 {
     if amount <= 0 {
         return 0;
     }
-    amount.saturating_mul(INSURANCE_PREMIUM_FEE_BPS) / INSURANCE_BPS_SCALE
+    round_up_div(
+        amount.saturating_mul(INSURANCE_PREMIUM_FEE_BPS),
+        INSURANCE_BPS_SCALE,
+    )
 }
 
 /// Hard ceiling on the number of summaries `get_loan_summaries` returns in a
@@ -205,6 +215,15 @@ const DEFAULT_OVERDUE_LEDGERS: u32 = 3 * LEDGERS_PER_MONTH; // ~90 days past due
 // ── Dynamic Fee Structure Constants ──────────────────────────────────
 /// Basis points scale (10000 = 100%).
 const BPS_SCALE: u32 = 10_000;
+
+fn round_up_div(numerator: i128, denominator: i128) -> i128 {
+    let quotient = numerator / denominator;
+    if numerator % denominator > 0 {
+        quotient.saturating_add(1)
+    } else {
+        quotient
+    }
+}
 /// Origination fees may not exceed 100% of a disbursement.
 const MAX_ORIGINATION_FEE_BPS: u32 = BPS_SCALE;
 /// Application fees may not exceed 100% of the requested principal.
@@ -299,6 +318,29 @@ pub struct LendingPoolContract;
 
 /// Internal helpers.
 impl LendingPoolContract {
+    const ADMIN_ACTION_INFO_KEY: &'static str = "admin_action_info";
+
+    fn authorize_admin_action(env: &Env, admin: &Address, action_type: &str) {
+        admin.require_auth();
+        let key = Symbol::new(env, Self::ADMIN_ACTION_INFO_KEY);
+        let mut info: AdminActionInfo =
+            env.storage()
+                .instance()
+                .get(&key)
+                .unwrap_or(AdminActionInfo {
+                action_count: 0,
+                last_action_type: None,
+                last_action_timestamp: 0,
+            });
+        info.action_count = info
+            .action_count
+            .checked_add(1)
+            .expect("admin action counter overflow");
+        info.last_action_type = Some(soroban_sdk::String::from_str(env, action_type));
+        info.last_action_timestamp = env.ledger().timestamp();
+        env.storage().instance().set(&key, &info);
+    }
+
     fn read_config(env: &Env) -> Result<PoolConfig, PoolError> {
         env.storage()
             .instance()
@@ -607,6 +649,13 @@ impl LendingPoolContract {
             .unwrap_or(100u32)
     }
 
+    fn calculate_extension_fee(outstanding_debt: i128, fee_bps: u32) -> i128 {
+        if outstanding_debt <= 0 || fee_bps == 0 {
+            return 0;
+        }
+        round_up_div(outstanding_debt * fee_bps as i128, BPS_SCALE as i128)
+    }
+
     // ── Interest-Only Intro Storage Helpers ──────────────────────────────
 
     fn read_loan_intro_config(env: &Env, loan_id: &BytesN<32>) -> Option<LoanIntroConfig> {
@@ -637,7 +686,10 @@ impl LendingPoolContract {
         if interest <= 0 || config.fee_switch_bps == 0 {
             return (0, interest.max(0));
         }
-        let fee = (interest * config.fee_switch_bps as i128) / BPS_SCALE as i128;
+        let fee = round_up_div(
+            interest * config.fee_switch_bps as i128,
+            BPS_SCALE as i128,
+        );
         (fee, interest - fee)
     }
 
@@ -650,10 +702,12 @@ impl LendingPoolContract {
         if config.origination_fee_bps > MAX_ORIGINATION_FEE_BPS {
             return Err(PoolError::FeeTooHigh);
         }
-        let fee = principal
-            .checked_mul(config.origination_fee_bps as i128)
-            .ok_or(PoolError::InvalidAmount)?
-            / BPS_SCALE as i128;
+        let fee = round_up_div(
+            principal
+                .checked_mul(config.origination_fee_bps as i128)
+                .ok_or(PoolError::InvalidAmount)?,
+            BPS_SCALE as i128,
+        );
         Ok((fee, principal - fee))
     }
 
@@ -691,10 +745,12 @@ impl LendingPoolContract {
         if principal <= 0 || config.application_fee_bps == 0 {
             return Ok(0);
         }
-        Ok(principal
-            .checked_mul(config.application_fee_bps as i128)
-            .ok_or(PoolError::InvalidAmount)?
-            / BPS_SCALE as i128)
+        Ok(round_up_div(
+            principal
+                .checked_mul(config.application_fee_bps as i128)
+                .ok_or(PoolError::InvalidAmount)?,
+            BPS_SCALE as i128,
+        ))
     }
 
     /// Refund the escrowed application fee for `loan_id` to `borrower`.
@@ -879,8 +935,9 @@ impl LendingPoolContract {
         }
         let remaining_principal = (loan.principal - loan.repaid).max(0);
         let age = env.ledger().sequence().saturating_sub(loan.created_ledger);
-        let bps = Self::early_fee_bps_for_age(&Self::read_loan_early_fee_schedule(env, loan_id), age);
-        (remaining_principal * bps as i128) / BPS_SCALE as i128
+        let bps =
+            Self::early_fee_bps_for_age(&Self::read_loan_early_fee_schedule(env, loan_id), age);
+        round_up_div(remaining_principal * bps as i128, BPS_SCALE as i128)
     }
 
     /// Whether closing the loan on this payment counts as *early*.
@@ -1701,7 +1758,10 @@ impl LendingPoolContract {
 
     /// Calculate the fee amount for a given withdrawal amount and fee rate.
     fn calculate_fee_amount(amount: i128, fee_bps: u32) -> i128 {
-        (amount * fee_bps as i128) / BPS_SCALE as i128
+        if amount <= 0 || fee_bps == 0 {
+            return 0;
+        }
+        round_up_div(amount * fee_bps as i128, BPS_SCALE as i128)
     }
 
     /// Returns `true` when the investor's holding duration exempts the
@@ -1948,10 +2008,12 @@ impl LendingPoolContract {
             None => return uncapped,
         };
         let fee_for_days = |days: u32| -> i128 {
-            installment
-                .saturating_mul(daily_bps as i128)
-                .saturating_mul(days as i128)
-                / BPS_SCALE as i128
+            round_up_div(
+                installment
+                    .saturating_mul(daily_bps as i128)
+                    .saturating_mul(days as i128),
+                BPS_SCALE as i128,
+            )
         };
         let full_periods = overdue_ledgers / LEDGERS_PER_MONTH;
         let days_per_period = LEDGERS_PER_MONTH / LEDGERS_PER_DAY;
@@ -2470,7 +2532,7 @@ impl LendingPoolContract {
             return Err(PoolError::AlreadyInitialized);
         }
 
-        admin.require_auth();
+        Self::authorize_admin_action(&env, &admin, "initialize");
 
         let config = PoolConfig {
             admin,
@@ -2741,7 +2803,7 @@ impl LendingPoolContract {
     /// Setting `0` disables the grace window for subsequent deposits. Admin-only.
     pub fn set_withdrawal_grace_ledgers(env: Env, grace_ledgers: u32) -> Result<(), PoolError> {
         let config = Self::read_config(&env)?;
-        config.admin.require_auth();
+        Self::authorize_admin_action(&env, &config.admin, "set_withdrawal_grace_ledgers");
         env.storage()
             .instance()
             .set(&FeatureKey::WithdrawalGraceLedgers, &grace_ledgers);
@@ -2808,7 +2870,7 @@ impl LendingPoolContract {
         threshold_bps: u32,
     ) -> Result<(), PoolError> {
         let config = Self::read_config(&env)?;
-        config.admin.require_auth();
+        Self::authorize_admin_action(&env, &config.admin, "set_utilization_pause_threshold");
         if threshold_bps > BPS_SCALE {
             return Err(PoolError::InvalidAmount);
         }
@@ -2839,7 +2901,7 @@ impl LendingPoolContract {
     /// utilization to drop below the threshold. Admin-only.
     pub fn clear_utilization_auto_pause(env: Env) -> Result<(), PoolError> {
         let config = Self::read_config(&env)?;
-        config.admin.require_auth();
+        Self::authorize_admin_action(&env, &config.admin, "clear_utilization_auto_pause");
         env.storage()
             .instance()
             .set(&FeatureKey::UtilizationAutoPaused, &false);
@@ -2855,7 +2917,7 @@ impl LendingPoolContract {
     /// timelock cannot be disabled. Admin-only.
     pub fn set_deposit_cap_delay(env: Env, delay_ledgers: u32) -> Result<(), PoolError> {
         let config = Self::read_config(&env)?;
-        config.admin.require_auth();
+        Self::authorize_admin_action(&env, &config.admin, "set_deposit_cap_delay");
         if delay_ledgers < MIN_CAP_CHANGE_DELAY_LEDGERS {
             return Err(PoolError::InvalidAmount);
         }
@@ -2876,7 +2938,7 @@ impl LendingPoolContract {
     /// blocks further deposits until the total falls below it. Admin-only.
     pub fn set_tranche_deposit_cap(env: Env, tranche: Tranche, cap: i128) -> Result<(), PoolError> {
         let config = Self::read_config(&env)?;
-        config.admin.require_auth();
+        Self::authorize_admin_action(&env, &config.admin, "set_tranche_deposit_cap");
         Self::change_cap_with_timelock(
             &env,
             FeatureKey::TrancheDepositCap(tranche.clone()),
@@ -2891,7 +2953,7 @@ impl LendingPoolContract {
     /// Admin-only.
     pub fn set_investor_deposit_cap(env: Env, cap: i128) -> Result<(), PoolError> {
         let config = Self::read_config(&env)?;
-        config.admin.require_auth();
+        Self::authorize_admin_action(&env, &config.admin, "set_investor_deposit_cap");
         Self::change_cap_with_timelock(
             &env,
             FeatureKey::InvestorDepositCap,
@@ -2905,7 +2967,7 @@ impl LendingPoolContract {
     /// nothing is pending. Admin-only.
     pub fn cancel_tranche_cap_change(env: Env, tranche: Tranche) -> Result<(), PoolError> {
         let config = Self::read_config(&env)?;
-        config.admin.require_auth();
+        Self::authorize_admin_action(&env, &config.admin, "cancel_tranche_cap_change");
         let key = FeatureKey::PendingTrancheCap(tranche.clone());
         if env.storage().instance().has(&key) {
             env.storage().instance().remove(&key);
@@ -2919,7 +2981,7 @@ impl LendingPoolContract {
     /// when nothing is pending. Admin-only.
     pub fn cancel_investor_cap_change(env: Env) -> Result<(), PoolError> {
         let config = Self::read_config(&env)?;
-        config.admin.require_auth();
+        Self::authorize_admin_action(&env, &config.admin, "cancel_investor_cap_change");
         let key = FeatureKey::PendingInvestorCap;
         if env.storage().instance().has(&key) {
             env.storage().instance().remove(&key);
@@ -3060,7 +3122,7 @@ impl LendingPoolContract {
     /// feature is fully opt-in for an existing deployment.
     pub fn set_lockup_bonus_fee_share_bps(env: Env, bps: u32) -> Result<(), PoolError> {
         let config = Self::read_config(&env)?;
-        config.admin.require_auth();
+        Self::authorize_admin_action(&env, &config.admin, "set_lockup_bonus_fee_share_bps");
         if bps > BPS_SCALE {
             return Err(PoolError::InvalidAmount);
         }
@@ -3460,7 +3522,7 @@ impl LendingPoolContract {
         Self::check_not_paused(&env)?;
         Self::check_utilization_not_auto_paused(&env)?;
         let config = Self::read_config(&env)?;
-        config.admin.require_auth();
+        Self::authorize_admin_action(&env, &config.admin, "approve_loan_with_intro");
 
         let mut loan = Self::read_loan(&env, &loan_id)?;
 
@@ -3640,7 +3702,7 @@ impl LendingPoolContract {
     /// re-checked.
     pub fn set_max_ltv_bps(env: Env, max_ltv_bps: u32) -> Result<(), PoolError> {
         let config = Self::read_config(&env)?;
-        config.admin.require_auth();
+        Self::authorize_admin_action(&env, &config.admin, "set_max_ltv_bps");
         if max_ltv_bps > BPS_SCALE {
             return Err(PoolError::InvalidAmount);
         }
@@ -3675,7 +3737,7 @@ impl LendingPoolContract {
     /// 7 decimals for one unit of collateral in pool-token terms.
     pub fn set_price_oracle(env: Env, oracle: Address) -> Result<(), PoolError> {
         let config = Self::read_config(&env)?;
-        config.admin.require_auth();
+        Self::authorize_admin_action(&env, &config.admin, "set_price_oracle");
         env.storage().instance().set(&PoolExtKey::PriceOracle, &oracle);
         env.storage()
             .instance()
@@ -3713,7 +3775,7 @@ impl LendingPoolContract {
     pub fn reject_loan(env: Env, loan_id: BytesN<32>) -> Result<(), PoolError> {
         Self::check_not_paused(&env)?;
         let config = Self::read_config(&env)?;
-        config.admin.require_auth();
+        Self::authorize_admin_action(&env, &config.admin, "reject_loan");
 
         let mut loan = Self::read_loan(&env, &loan_id)?;
 
@@ -4036,11 +4098,7 @@ impl LendingPoolContract {
         // Charge one-time extension fee (basis points of outstanding debt) routed to treasury
         let config = Self::read_config(&env)?;
         let fee_bps = Self::read_extension_fee_bps(&env);
-        let fee = if fee_bps > 0 && loan.outstanding_debt > 0 {
-            (loan.outstanding_debt * fee_bps as i128) / BPS_SCALE as i128
-        } else {
-            0i128
-        };
+        let fee = Self::calculate_extension_fee(loan.outstanding_debt, fee_bps);
 
         if fee > 0 {
             let token = Self::token_client(&env, &config.token);
@@ -4083,7 +4141,7 @@ impl LendingPoolContract {
     ) -> Result<(), PoolError> {
         Self::check_not_paused(&env)?;
         let config = Self::read_config(&env)?;
-        config.admin.require_auth();
+        Self::authorize_admin_action(&env, &config.admin, "set_extension_config");
         if extension_fee_bps > BPS_SCALE {
             return Err(PoolError::InvalidAmount);
         }
@@ -4113,7 +4171,7 @@ impl LendingPoolContract {
     ) -> Result<(), PoolError> {
         Self::check_not_paused(&env)?;
         let config = Self::read_config(&env)?;
-        config.admin.require_auth();
+        Self::authorize_admin_action(&env, &config.admin, "request_refinance");
         Self::record_refinance_request(
             env,
             &config,
@@ -4219,7 +4277,7 @@ impl LendingPoolContract {
     pub fn execute_refinance(env: Env, loan_id: BytesN<32>) -> Result<(), PoolError> {
         Self::check_not_paused(&env)?;
         let config = Self::read_config(&env)?;
-        config.admin.require_auth();
+        Self::authorize_admin_action(&env, &config.admin, "execute_refinance");
         Self::apply_refinance(env, loan_id)
     }
 
@@ -4231,7 +4289,8 @@ impl LendingPoolContract {
         pool_bps: u32,
         treasury_bps: u32,
     ) -> Result<(), PoolError> {
-        Self::read_config(&env)?.admin.require_auth();
+        let admin = Self::read_config(&env)?.admin;
+        Self::authorize_admin_action(&env, &admin, "set_refinance_fee_config");
         if fee_bps > BPS_SCALE || pool_bps.checked_add(treasury_bps) != Some(BPS_SCALE) {
             return Err(PoolError::InvalidAmount);
         }
@@ -4334,15 +4393,19 @@ impl LendingPoolContract {
         let (fee_bps, _, treasury_bps) = Self::get_refinance_fee_config(env.clone());
         // Split the multiplication so even large balances do not overflow.
         let scale = BPS_SCALE as i128;
-        let share = |amount: i128, bps: u32| {
+        let share_floor = |amount: i128, bps: u32| {
             (amount / scale) * bps as i128 + (amount % scale) * bps as i128 / scale
         };
-        let fee = share(loan.outstanding_debt.max(0), fee_bps);
+        let share_ceil = |amount: i128, bps: u32| {
+            (amount / scale) * bps as i128
+                + round_up_div((amount % scale) * bps as i128, scale)
+        };
+        let fee = share_ceil(loan.outstanding_debt.max(0), fee_bps);
         if fee == 0 {
             return Ok(());
         }
 
-        let treasury_fee = share(fee, treasury_bps);
+        let treasury_fee = share_floor(fee, treasury_bps);
         // Assign any rounding remainder to the pool so the full fee is routed.
         let pool_fee = fee - treasury_fee;
         let liquidity = Self::read_total_liquidity(env)
@@ -4380,7 +4443,7 @@ impl LendingPoolContract {
     ) -> Result<(), PoolError> {
         Self::check_not_paused(&env)?;
         let config = Self::read_config(&env)?;
-        config.admin.require_auth();
+        Self::authorize_admin_action(&env, &config.admin, "refinance_loan");
         Self::record_refinance_request(
             env.clone(),
             &config,
@@ -4408,7 +4471,7 @@ impl LendingPoolContract {
         }
 
         let config = Self::read_config(&env)?;
-        config.admin.require_auth();
+        Self::authorize_admin_action(&env, &config.admin, "disburse");
         Self::non_reentrant(&env, || {
             let mut loan = Self::read_loan(&env, &loan_id)?;
 
@@ -4566,7 +4629,7 @@ impl LendingPoolContract {
     pub fn batch_disburse(env: Env, requests: Vec<BatchDisburseItem>) -> Result<u32, PoolError> {
         Self::check_not_paused(&env)?;
         let config = Self::read_config(&env)?;
-        config.admin.require_auth();
+        Self::authorize_admin_action(&env, &config.admin, "batch_disburse");
 
         let mut success_count: u32 = 0;
         let len = requests.len();
@@ -4753,7 +4816,7 @@ impl LendingPoolContract {
         }
 
         let config = Self::read_config(&env)?;
-        config.admin.require_auth();
+        Self::authorize_admin_action(&env, &config.admin, "refund_milestone_dispute");
 
         let mut loan = Self::read_loan(&env, &loan_id)?;
 
@@ -4938,7 +5001,7 @@ impl LendingPoolContract {
     /// pegged is rejected at repayment because there is no rate to convert it.
     pub fn add_repayment_asset(env: Env, asset: Address, pegged: bool) -> Result<(), PoolError> {
         let config = Self::read_config(&env)?;
-        config.admin.require_auth();
+        Self::authorize_admin_action(&env, &config.admin, "add_repayment_asset");
         let decimals = Self::token_client(&env, &asset).decimals();
         env.storage().persistent().set(
             &PoolExtKey::RepaymentAsset(asset),
@@ -4950,7 +5013,7 @@ impl LendingPoolContract {
     /// Admin removes an asset from the accepted repayment list.
     pub fn remove_repayment_asset(env: Env, asset: Address) -> Result<(), PoolError> {
         let config = Self::read_config(&env)?;
-        config.admin.require_auth();
+        Self::authorize_admin_action(&env, &config.admin, "remove_repayment_asset");
         env.storage()
             .persistent()
             .remove(&PoolExtKey::RepaymentAsset(asset));
@@ -5178,8 +5241,10 @@ impl LendingPoolContract {
                 let overdue_ledgers = current_ledger - grace_deadline;
                 let days_overdue = (overdue_ledgers / LEDGERS_PER_DAY) + 1;
                 let daily_bps = Self::daily_penalty_bps(&env);
-                let uncapped_penalty =
-                    (sched.monthly_amount * daily_bps as i128 * days_overdue as i128) / 10_000;
+                let uncapped_penalty = round_up_div(
+                    sched.monthly_amount * daily_bps as i128 * days_overdue as i128,
+                    BPS_SCALE as i128,
+                );
                 // Late fees stop at the configured per-period cap, if any.
                 let penalty = Self::apply_late_fee_cap(
                     &env,
@@ -5745,7 +5810,7 @@ impl LendingPoolContract {
     ) -> Result<(), PoolError> {
         Self::check_not_paused(&env)?;
         let config = Self::read_config(&env)?;
-        config.admin.require_auth();
+        Self::authorize_admin_action(&env, &config.admin, "register_loan_symbol");
         env.storage()
             .persistent()
             .set(&DataKey::LoanSymbolMap(symbol), &loan_id);
@@ -5768,7 +5833,7 @@ impl LendingPoolContract {
             return Err(PoolError::InvalidAmount);
         }
         let config = Self::read_config(&env)?;
-        config.admin.require_auth();
+        Self::authorize_admin_action(&env, &config.admin, "set_loan_collateral");
 
         let existing = Self::read_loan_collateral(&env, &loan_id);
         let released = existing.map(|c| c.released_collateral).unwrap_or(0);
@@ -6009,7 +6074,7 @@ impl LendingPoolContract {
     /// the timelock (changes apply immediately). Admin-only.
     pub fn set_haircut_change_delay(env: Env, delay_ledgers: u32) -> Result<(), PoolError> {
         let config = Self::read_config(&env)?;
-        config.admin.require_auth();
+        Self::authorize_admin_action(&env, &config.admin, "set_haircut_change_delay");
 
         env.storage()
             .instance()
@@ -6038,7 +6103,7 @@ impl LendingPoolContract {
         haircut_bps: u32,
     ) -> Result<(), PoolError> {
         let config = Self::read_config(&env)?;
-        config.admin.require_auth();
+        Self::authorize_admin_action(&env, &config.admin, "set_asset_class_haircut");
 
         if haircut_bps > MAX_HAIRCUT_BPS {
             return Err(PoolError::InvalidCollateralRatio);
@@ -6155,7 +6220,7 @@ impl LendingPoolContract {
     pub fn mark_default(env: Env, loan_id: BytesN<32>) -> Result<(), PoolError> {
         Self::check_not_paused(&env)?;
         let config = Self::read_config(&env)?;
-        config.admin.require_auth();
+        Self::authorize_admin_action(&env, &config.admin, "mark_default");
 
         Self::execute_default(&env, &config, &loan_id, None)
     }
@@ -6187,7 +6252,7 @@ impl LendingPoolContract {
     /// Setting either to zero disables the reward.
     pub fn set_keeper_reward(env: Env, reward_bps: u32, reward_cap: i128) -> Result<(), PoolError> {
         let config = Self::read_config(&env)?;
-        config.admin.require_auth();
+        Self::authorize_admin_action(&env, &config.admin, "set_keeper_reward");
 
         if reward_bps > BPS_SCALE || reward_cap < 0 {
             return Err(PoolError::InvalidAmount);
@@ -6419,7 +6484,7 @@ impl LendingPoolContract {
     ) -> Result<(), PoolError> {
         Self::check_not_paused(&env)?;
         let config = Self::read_config(&env)?;
-        config.admin.require_auth();
+        Self::authorize_admin_action(&env, &config.admin, "recover_default");
 
         if recovered_amount <= 0 {
             return Err(PoolError::InvalidAmount);
@@ -6854,6 +6919,19 @@ impl LendingPoolContract {
         Self::read_config(&env)
     }
 
+    /// Returns the number of successful admin-authorized state changes and
+    /// the type and timestamp of the most recent action.
+    pub fn get_admin_action_info(env: Env) -> AdminActionInfo {
+        env.storage()
+            .instance()
+            .get(&Symbol::new(&env, Self::ADMIN_ACTION_INFO_KEY))
+            .unwrap_or(AdminActionInfo {
+                action_count: 0,
+                last_action_type: None,
+                last_action_timestamp: 0,
+            })
+    }
+
     /// Returns the total available liquidity.
     pub fn get_liquidity(env: Env) -> i128 {
         Self::read_total_liquidity(&env)
@@ -6975,7 +7053,7 @@ impl LendingPoolContract {
     /// loans are priced from the active curve.
     pub fn set_borrow_rate_curve(env: Env, curve: BorrowRateCurve) -> Result<(), PoolError> {
         let config = Self::read_config(&env)?;
-        config.admin.require_auth();
+        Self::authorize_admin_action(&env, &config.admin, "set_borrow_rate_curve");
 
         if curve.optimal_utilization_bps > BPS_SCALE
             || curve.min_rate_bps < MIN_BORROW_RATE_BPS
@@ -7204,7 +7282,7 @@ impl LendingPoolContract {
         loan_id: BytesN<32>,
     ) -> Result<(LoanPortabilitySnapshot, BytesN<32>), PoolError> {
         let config = Self::read_config(&env)?;
-        config.admin.require_auth();
+        Self::authorize_admin_action(&env, &config.admin, "export_loan_for_portability");
         let loan = Self::read_loan(&env, &loan_id)?;
         loan.borrower.require_auth();
         let schedule = env
@@ -7241,7 +7319,7 @@ impl LendingPoolContract {
     ) -> Result<(), PoolError> {
         Self::check_not_paused(&env)?;
         let config = Self::read_config(&env)?;
-        config.admin.require_auth();
+        Self::authorize_admin_action(&env, &config.admin, "import_ported_loan");
         snapshot.loan.borrower.require_auth();
         if Self::portability_proof(&env, &snapshot) != proof {
             return Err(PoolError::Unauthorized);
@@ -7474,7 +7552,7 @@ impl LendingPoolContract {
     /// Halt all state-mutating operations. Admin-only.
     pub fn pause(env: Env) -> Result<(), PoolError> {
         let config = Self::read_config(&env)?;
-        config.admin.require_auth();
+        Self::authorize_admin_action(&env, &config.admin, "pause");
         env.storage().instance().set(&DataKey::Paused, &true);
         env.storage()
             .instance()
@@ -7490,7 +7568,7 @@ impl LendingPoolContract {
     /// incident, but can never unpause or modify any pool configuration.
     pub fn set_pause_guardian(env: Env, guardian: Address) -> Result<(), PoolError> {
         let config = Self::read_config(&env)?;
-        config.admin.require_auth();
+        Self::authorize_admin_action(&env, &config.admin, "set_pause_guardian");
         let old: Option<Address> = env.storage().instance().get(&PoolExtKey::PauseGuardian);
         env.storage()
             .instance()
@@ -7506,7 +7584,7 @@ impl LendingPoolContract {
     /// Remove the configured pause-only guardian. Admin-only.
     pub fn clear_pause_guardian(env: Env) -> Result<(), PoolError> {
         let config = Self::read_config(&env)?;
-        config.admin.require_auth();
+        Self::authorize_admin_action(&env, &config.admin, "clear_pause_guardian");
         let old: Option<Address> = env.storage().instance().get(&PoolExtKey::PauseGuardian);
         env.storage().instance().remove(&PoolExtKey::PauseGuardian);
         env.storage()
@@ -7553,7 +7631,7 @@ impl LendingPoolContract {
     /// Resume all operations after a pause. Admin-only.
     pub fn unpause(env: Env) -> Result<(), PoolError> {
         let config = Self::read_config(&env)?;
-        config.admin.require_auth();
+        Self::authorize_admin_action(&env, &config.admin, "unpause");
         env.storage().instance().set(&DataKey::Paused, &false);
         env.storage()
             .instance()
@@ -7572,7 +7650,7 @@ impl LendingPoolContract {
     /// state and the admin who made the change.
     pub fn set_function_paused(env: Env, group: PauseGroup, paused: bool) -> Result<(), PoolError> {
         let config = Self::read_config(&env)?;
-        config.admin.require_auth();
+        Self::authorize_admin_action(&env, &config.admin, "set_function_paused");
 
         env.storage()
             .instance()
@@ -7605,7 +7683,7 @@ impl LendingPoolContract {
     /// proposal and restarts the window.
     pub fn propose_new_admin(env: Env, new_admin: Address) -> Result<(), PoolError> {
         let config = Self::read_config(&env)?;
-        config.admin.require_auth();
+        Self::authorize_admin_action(&env, &config.admin, "propose_new_admin");
         let expires_at = env
             .ledger()
             .timestamp()
@@ -7646,7 +7724,7 @@ impl LendingPoolContract {
     /// `NotPendingAdmin` when nothing is pending.
     pub fn cancel_admin_transfer(env: Env) -> Result<(), PoolError> {
         let config = Self::read_config(&env)?;
-        config.admin.require_auth();
+        Self::authorize_admin_action(&env, &config.admin, "cancel_admin_transfer");
         let pending: Address = env
             .storage()
             .instance()
@@ -7665,7 +7743,7 @@ impl LendingPoolContract {
     /// Admin-only.
     pub fn set_admin_transfer_window(env: Env, window_secs: u64) -> Result<(), PoolError> {
         let config = Self::read_config(&env)?;
-        config.admin.require_auth();
+        Self::authorize_admin_action(&env, &config.admin, "set_admin_transfer_window");
         if window_secs == 0 {
             return Err(PoolError::InvalidAmount);
         }
@@ -7730,7 +7808,7 @@ impl LendingPoolContract {
     /// cancellation, so a change applies to existing records too.
     pub fn set_loan_request_cooldown(env: Env, cooldown_secs: u64) -> Result<(), PoolError> {
         let config = Self::read_config(&env)?;
-        config.admin.require_auth();
+        Self::authorize_admin_action(&env, &config.admin, "set_loan_request_cooldown");
 
         env.storage()
             .instance()
@@ -7760,7 +7838,7 @@ impl LendingPoolContract {
     /// Admin-only. A no-op when the borrower has no recorded rejection.
     pub fn clear_loan_request_cooldown(env: Env, borrower: Address) -> Result<(), PoolError> {
         let config = Self::read_config(&env)?;
-        config.admin.require_auth();
+        Self::authorize_admin_action(&env, &config.admin, "clear_loan_request_cooldown");
 
         env.storage()
             .persistent()
@@ -7814,7 +7892,7 @@ impl LendingPoolContract {
     /// term they were requested with.
     pub fn set_max_loan_term(env: Env, tier: RiskTier, max_months: u32) -> Result<(), PoolError> {
         let config = Self::read_config(&env)?;
-        config.admin.require_auth();
+        Self::authorize_admin_action(&env, &config.admin, "set_max_loan_term");
 
         env.storage()
             .instance()
@@ -7859,7 +7937,7 @@ impl LendingPoolContract {
     /// Missing or expired verifications receive the 12% fallback rate.
     pub fn set_verification_registry(env: Env, registry: Address) -> Result<(), PoolError> {
         let config = Self::read_config(&env)?;
-        config.admin.require_auth();
+        Self::authorize_admin_action(&env, &config.admin, "set_verification_registry");
 
         env.storage()
             .instance()
@@ -7997,7 +8075,7 @@ impl LendingPoolContract {
             .unwrap_or(0);
         let bps = configured.min(MAX_ASSUMPTION_FEE_BPS) as i128;
         let outstanding = loan.principal.saturating_sub(loan.repaid).max(0);
-        outstanding.saturating_mul(bps) / BPS_SCALE as i128
+        round_up_div(outstanding.saturating_mul(bps), BPS_SCALE as i128)
     }
 
     /// Configure the loan assumption fee, in basis points of the loan's
@@ -8005,7 +8083,7 @@ impl LendingPoolContract {
     /// (`MAX_ASSUMPTION_FEE_BPS`). `0` disables the fee. Admin-only.
     pub fn set_assumption_fee(env: Env, fee_bps: u32) -> Result<(), LoanAssumptionError> {
         let config = Self::read_config(&env).map_err(|_| LoanAssumptionError::NotInitialized)?;
-        config.admin.require_auth();
+        Self::authorize_admin_action(&env, &config.admin, "set_assumption_fee");
         if fee_bps > MAX_ASSUMPTION_FEE_BPS {
             return Err(LoanAssumptionError::AssumptionFeeCapExceeded);
         }
@@ -8069,7 +8147,7 @@ impl LendingPoolContract {
     /// approval of privileged operations (e.g. restructure approval). Admin-only.
     pub fn set_multisig_validator(env: Env, validator: Address) -> Result<(), PoolError> {
         let config = Self::read_config(&env)?;
-        config.admin.require_auth();
+        Self::authorize_admin_action(&env, &config.admin, "set_multisig_validator");
 
         env.storage()
             .instance()
@@ -8090,7 +8168,7 @@ impl LendingPoolContract {
     /// amount reaches the contractor.
     pub fn set_insurance_pool(env: Env, insurance_pool: Address) -> Result<(), PoolError> {
         let config = Self::read_config(&env)?;
-        config.admin.require_auth();
+        Self::authorize_admin_action(&env, &config.admin, "set_insurance_pool");
 
         env.storage()
             .instance()
@@ -8119,7 +8197,7 @@ impl LendingPoolContract {
     /// `GovernanceContractNotSet`.
     pub fn set_governance_contract(env: Env, governance: Address) -> Result<(), PoolError> {
         let config = Self::read_config(&env)?;
-        config.admin.require_auth();
+        Self::authorize_admin_action(&env, &config.admin, "set_governance_contract");
 
         env.storage()
             .instance()
@@ -8152,7 +8230,7 @@ impl LendingPoolContract {
             return Err(PoolError::InvalidAmount);
         }
         let mut config = Self::read_config(&env)?;
-        config.admin.require_auth();
+        Self::authorize_admin_action(&env, &config.admin, "set_emergency_injection_cap_bps");
 
         config.emergency_injection_cap_bps = cap_bps;
         env.storage().instance().set(&DataKey::Config, &config);
@@ -8212,7 +8290,7 @@ impl LendingPoolContract {
         Self::check_not_paused(&env)?;
 
         let config = Self::read_config(&env)?;
-        config.admin.require_auth();
+        Self::authorize_admin_action(&env, &config.admin, "inject_emergency_liquidity");
 
         // ── Governance gate ───────────────────────────────────────────────
         let governance: Address = env
@@ -8303,7 +8381,7 @@ impl LendingPoolContract {
         }
 
         let mut config = Self::read_config(&env)?;
-        config.admin.require_auth();
+        Self::authorize_admin_action(&env, &config.admin, "set_fee_switch_bps");
 
         // Governance gate. Fails closed when no validator is configured.
         let validator = Self::read_multisig_validator(&env)?;
@@ -8337,7 +8415,7 @@ impl LendingPoolContract {
         }
 
         let mut config = Self::read_config(&env)?;
-        config.admin.require_auth();
+        Self::authorize_admin_action(&env, &config.admin, "set_origination_fee_bps");
         let previous_bps = config.origination_fee_bps;
         config.origination_fee_bps = new_bps;
         env.storage().instance().set(&DataKey::Config, &config);
@@ -8368,7 +8446,7 @@ impl LendingPoolContract {
         }
 
         let mut config = Self::read_config(&env)?;
-        config.admin.require_auth();
+        Self::authorize_admin_action(&env, &config.admin, "set_application_fee_bps");
         let previous_bps = config.application_fee_bps;
         config.application_fee_bps = new_bps;
         env.storage().instance().set(&DataKey::Config, &config);
@@ -8420,7 +8498,7 @@ impl LendingPoolContract {
     /// after the fact by opening an escrow account while the loan is live.
     pub fn set_prepay_waiver_ledgers(env: Env, ledgers: u32) -> Result<(), PoolError> {
         let mut config = Self::read_config(&env)?;
-        config.admin.require_auth();
+        Self::authorize_admin_action(&env, &config.admin, "set_prepay_waiver_ledgers");
         let previous = config.prepay_waiver_ledgers;
         config.prepay_waiver_ledgers = ledgers;
         env.storage().instance().set(&DataKey::Config, &config);
@@ -8456,7 +8534,7 @@ impl LendingPoolContract {
         year3_plus_bps: u32,
     ) -> Result<(), PoolError> {
         let config = Self::read_config(&env)?;
-        config.admin.require_auth();
+        Self::authorize_admin_action(&env, &config.admin, "set_early_repayment_fee_schedule");
         if year1_bps > BPS_SCALE || year1_bps < year2_bps || year2_bps < year3_plus_bps {
             return Err(PoolError::InvalidAmount);
         }
@@ -8511,7 +8589,7 @@ impl LendingPoolContract {
         start_ledger: u32,
     ) -> Result<(), PoolError> {
         let config = Self::read_config(&env)?;
-        config.admin.require_auth();
+        Self::authorize_admin_action(&env, &config.admin, "record_escrow_rel_start");
 
         Self::set_escrow_rel_start(&env, &borrower, start_ledger);
 
@@ -8574,7 +8652,7 @@ impl LendingPoolContract {
     /// A limit <= 0 means no limit.
     pub fn set_daily_borrow_limit(env: Env, limit: i128) -> Result<(), PoolError> {
         let config = Self::read_config(&env)?;
-        config.admin.require_auth();
+        Self::authorize_admin_action(&env, &config.admin, "set_daily_borrow_limit");
 
         env.storage()
             .instance()
@@ -8600,7 +8678,7 @@ impl LendingPoolContract {
     /// due date before late penalties begin to accrue. Admin-only.
     pub fn set_grace_period(env: Env, grace_ledgers: u32) -> Result<(), PoolError> {
         let config = Self::read_config(&env)?;
-        config.admin.require_auth();
+        Self::authorize_admin_action(&env, &config.admin, "set_grace_period");
 
         env.storage()
             .instance()
@@ -8623,7 +8701,7 @@ impl LendingPoolContract {
     /// Admin-only.
     pub fn set_daily_penalty_bps(env: Env, daily_bps: u32) -> Result<(), PoolError> {
         let config = Self::read_config(&env)?;
-        config.admin.require_auth();
+        Self::authorize_admin_action(&env, &config.admin, "set_daily_penalty_bps");
 
         env.storage()
             .instance()
@@ -8643,7 +8721,7 @@ impl LendingPoolContract {
     /// disables the cap and keeps late fees exactly as before. Admin-only.
     pub fn set_late_fee_cap(env: Env, max_abs: i128, max_bps: u32) -> Result<(), PoolError> {
         let config = Self::read_config(&env)?;
-        config.admin.require_auth();
+        Self::authorize_admin_action(&env, &config.admin, "set_late_fee_cap");
         if max_abs < 0 || max_bps > BPS_SCALE {
             return Err(PoolError::InvalidAmount);
         }
@@ -8683,7 +8761,7 @@ impl LendingPoolContract {
     /// default — disables the cap. Admin-only.
     pub fn set_late_fee_lifetime_cap_bps(env: Env, cap_bps: u32) -> Result<(), PoolError> {
         let config = Self::read_config(&env)?;
-        config.admin.require_auth();
+        Self::authorize_admin_action(&env, &config.admin, "set_late_fee_lifetime_cap_bps");
         if cap_bps > BPS_SCALE {
             return Err(PoolError::InvalidAmount);
         }
@@ -8727,7 +8805,7 @@ impl LendingPoolContract {
     /// boundary. `0` — the default — disables the cap. Admin-only.
     pub fn set_daily_repayment_cap(env: Env, cap: i128) -> Result<(), PoolError> {
         let config = Self::read_config(&env)?;
-        config.admin.require_auth();
+        Self::authorize_admin_action(&env, &config.admin, "set_daily_repayment_cap");
         if cap < 0 {
             return Err(PoolError::InvalidAmount);
         }
@@ -8761,7 +8839,7 @@ impl LendingPoolContract {
     /// the cap. Admin-only.
     pub fn set_investor_tranche_share_cap(env: Env, max_bps: u32) -> Result<(), PoolError> {
         let config = Self::read_config(&env)?;
-        config.admin.require_auth();
+        Self::authorize_admin_action(&env, &config.admin, "set_investor_tranche_share_cap");
         if max_bps > BPS_SCALE {
             return Err(PoolError::InvalidAmount);
         }
@@ -8793,7 +8871,7 @@ impl LendingPoolContract {
         lifetime_cap_bps: u32,
     ) -> Result<(), PoolError> {
         let config = Self::read_config(&env)?;
-        config.admin.require_auth();
+        Self::authorize_admin_action(&env, &config.admin, "set_rate_adjustment_caps");
         if periodic_cap_bps > BPS_SCALE || lifetime_cap_bps > BPS_SCALE {
             return Err(PoolError::InvalidAmount);
         }
@@ -8840,7 +8918,7 @@ impl LendingPoolContract {
         new_rate_bps: u32,
     ) -> Result<(), RateAdjustmentError> {
         let config = Self::read_config(&env).map_err(|_| RateAdjustmentError::NotInitialized)?;
-        config.admin.require_auth();
+        Self::authorize_admin_action(&env, &config.admin, "adjust_loan_rate");
 
         let mut loan =
             Self::read_loan(&env, &loan_id).map_err(|_| RateAdjustmentError::LoanNotFound)?;
@@ -8888,7 +8966,7 @@ impl LendingPoolContract {
     /// only, so raising it can never strand capital already in the pool.
     pub fn set_min_deposit_amount(env: Env, amount: i128) -> Result<(), PoolError> {
         let mut config = Self::read_config(&env)?;
-        config.admin.require_auth();
+        Self::authorize_admin_action(&env, &config.admin, "set_min_deposit_amount");
 
         if amount < 0 {
             return Err(PoolError::InvalidAmount);
@@ -8928,7 +9006,7 @@ impl LendingPoolContract {
     /// blocks new requests until they drop back under the new ceiling.
     pub fn set_borrower_active_loan_cap(env: Env, max_loans: u32) -> Result<(), PoolError> {
         let mut config = Self::read_config(&env)?;
-        config.admin.require_auth();
+        Self::authorize_admin_action(&env, &config.admin, "set_borrower_active_loan_cap");
 
         let previous = config.max_active_loans_per_borrower;
         config.max_active_loans_per_borrower = max_loans;
@@ -8959,7 +9037,7 @@ impl LendingPoolContract {
         max_bps: u32,
     ) -> Result<(), PoolError> {
         let config = Self::read_config(&env)?;
-        config.admin.require_auth();
+        Self::authorize_admin_action(&env, &config.admin, "set_borrower_exposure_cap");
 
         if max_amount < 0 || max_bps > BPS_SCALE {
             return Err(PoolError::InvalidAmount);
@@ -9004,7 +9082,7 @@ impl LendingPoolContract {
     /// `0` disables the cooldown entirely (the deployment default).
     pub fn set_refinance_cooldown_ledgers(env: Env, cooldown: u32) -> Result<(), PoolError> {
         let mut config = Self::read_config(&env)?;
-        config.admin.require_auth();
+        Self::authorize_admin_action(&env, &config.admin, "set_refinance_cooldown_ledgers");
 
         config.refinance_cooldown_ledgers = cooldown;
         env.storage().instance().set(&DataKey::Config, &config);
@@ -9049,7 +9127,7 @@ impl LendingPoolContract {
     /// `refinance_loan` behaviour.
     pub fn set_rate_lock_window_ledgers(env: Env, window: u32) -> Result<(), PoolError> {
         let mut config = Self::read_config(&env)?;
-        config.admin.require_auth();
+        Self::authorize_admin_action(&env, &config.admin, "set_rate_lock_window_ledgers");
 
         config.rate_lock_window_ledgers = window;
         env.storage().instance().set(&DataKey::Config, &config);
@@ -9095,7 +9173,7 @@ impl LendingPoolContract {
     /// hide a mistake in a governance transaction.
     pub fn set_max_single_withdrawal(env: Env, amount: i128) -> Result<(), PoolError> {
         let mut config = Self::read_config(&env)?;
-        config.admin.require_auth();
+        Self::authorize_admin_action(&env, &config.admin, "set_max_single_withdrawal");
 
         if amount < 0 {
             return Err(PoolError::InvalidAmount);
@@ -9132,7 +9210,7 @@ impl LendingPoolContract {
     /// `current_ledger - investor.start_ledger >= waiver_ledgers`.
     pub fn set_redemption_waiver_ledgers(env: Env, waiver_ledgers: u32) -> Result<(), PoolError> {
         let mut config = Self::read_config(&env)?;
-        config.admin.require_auth();
+        Self::authorize_admin_action(&env, &config.admin, "set_redemption_waiver_ledgers");
         config.redemption_fee_waiver_ledgers = waiver_ledgers;
         env.storage().instance().set(&DataKey::Config, &config);
         env.storage()
@@ -9196,7 +9274,7 @@ impl LendingPoolContract {
     /// verbatim within the window.
     pub fn set_payoff_quote_window(env: Env, window_ledgers: u32) -> Result<(), PoolError> {
         let mut config = Self::read_config(&env)?;
-        config.admin.require_auth();
+        Self::authorize_admin_action(&env, &config.admin, "set_payoff_quote_window");
         config.payoff_quote_window_ledgers = window_ledgers;
         env.storage().instance().set(&DataKey::Config, &config);
         env.storage()
@@ -9295,7 +9373,7 @@ impl LendingPoolContract {
     /// investor's clock.
     pub fn set_deposit_cooldown_ledgers(env: Env, cooldown: u32) -> Result<(), PoolError> {
         let mut config = Self::read_config(&env)?;
-        config.admin.require_auth();
+        Self::authorize_admin_action(&env, &config.admin, "set_deposit_cooldown_ledgers");
 
         config.deposit_cooldown_ledgers = cooldown;
         env.storage().instance().set(&DataKey::Config, &config);
@@ -9337,7 +9415,7 @@ impl LendingPoolContract {
     /// restricted from depositing, withdrawing or claiming.
     pub fn set_dormant_period_ledgers(env: Env, period: u32) -> Result<(), PoolError> {
         let mut config = Self::read_config(&env)?;
-        config.admin.require_auth();
+        Self::authorize_admin_action(&env, &config.admin, "set_dormant_period_ledgers");
 
         config.dormant_period_ledgers = period;
         env.storage().instance().set(&DataKey::Config, &config);
@@ -9418,7 +9496,7 @@ impl LendingPoolContract {
     /// companies, contractors, and suppliers.
     pub fn add_contractor(env: Env, contractor: Address) -> Result<(), PoolError> {
         let config = Self::read_config(&env)?;
-        config.admin.require_auth();
+        Self::authorize_admin_action(&env, &config.admin, "add_contractor");
 
         env.storage()
             .persistent()
@@ -9435,7 +9513,7 @@ impl LendingPoolContract {
     /// Remove a contractor from the disbursement whitelist. Admin-only.
     pub fn remove_contractor(env: Env, contractor: Address) -> Result<(), PoolError> {
         let config = Self::read_config(&env)?;
-        config.admin.require_auth();
+        Self::authorize_admin_action(&env, &config.admin, "remove_contractor");
 
         env.storage()
             .persistent()
@@ -9463,7 +9541,7 @@ impl LendingPoolContract {
     /// operates in its original permissionless mode.
     pub fn set_permissioned_mode(env: Env, enabled: bool) -> Result<(), PoolError> {
         let mut config = Self::read_config(&env)?;
-        config.admin.require_auth();
+        Self::authorize_admin_action(&env, &config.admin, "set_permissioned_mode");
 
         config.permissioned_mode = enabled;
         env.storage().instance().set(&DataKey::Config, &config);
@@ -9483,7 +9561,7 @@ impl LendingPoolContract {
     /// entry never expires. Re-adding an address restarts its validity period.
     pub fn add_to_whitelist(env: Env, address: Address) -> Result<(), PoolError> {
         let config = Self::read_config(&env)?;
-        config.admin.require_auth();
+        Self::authorize_admin_action(&env, &config.admin, "add_to_whitelist");
 
         let expires_at = Self::default_whitelist_expiry(&env);
         Self::write_whitelist_entry(&env, &address, expires_at);
@@ -9504,7 +9582,7 @@ impl LendingPoolContract {
         expires_at: u64,
     ) -> Result<(), PoolError> {
         let config = Self::read_config(&env)?;
-        config.admin.require_auth();
+        Self::authorize_admin_action(&env, &config.admin, "add_to_whitelist_until");
 
         if expires_at <= env.ledger().timestamp() {
             return Err(PoolError::InvalidAmount);
@@ -9530,7 +9608,7 @@ impl LendingPoolContract {
         new_expiry: Option<u64>,
     ) -> Result<(), PoolError> {
         let config = Self::read_config(&env)?;
-        config.admin.require_auth();
+        Self::authorize_admin_action(&env, &config.admin, "renew_whitelist");
 
         if !Self::whitelist_flag(&env, &address) {
             return Err(PoolError::Unauthorized);
@@ -9553,7 +9631,7 @@ impl LendingPoolContract {
     /// Remove an address from the permissioned-mode whitelist. Admin-only.
     pub fn remove_from_whitelist(env: Env, address: Address) -> Result<(), PoolError> {
         let config = Self::read_config(&env)?;
-        config.admin.require_auth();
+        Self::authorize_admin_action(&env, &config.admin, "remove_from_whitelist");
 
         env.storage()
             .persistent()
@@ -9576,7 +9654,7 @@ impl LendingPoolContract {
     /// after the change. Admin-only.
     pub fn set_default_whitelist_validity(env: Env, validity_secs: u64) -> Result<(), PoolError> {
         let config = Self::read_config(&env)?;
-        config.admin.require_auth();
+        Self::authorize_admin_action(&env, &config.admin, "set_default_whitelist_validity");
 
         env.storage()
             .instance()
@@ -9718,7 +9796,7 @@ impl LendingPoolContract {
     /// executing an upgrade.  Pass `0` to disable the timelock.  Admin-only.
     pub fn set_upgrade_delay(env: Env, delay_ledgers: u32) -> Result<(), PoolError> {
         let config = Self::read_config(&env)?;
-        config.admin.require_auth();
+        Self::authorize_admin_action(&env, &config.admin, "set_upgrade_delay");
 
         env.storage()
             .instance()
@@ -9740,7 +9818,7 @@ impl LendingPoolContract {
     /// Admin-only.
     pub fn upgrade(env: Env, new_wasm_hash: BytesN<32>) -> Result<(), PoolError> {
         let config = Self::read_config(&env)?;
-        config.admin.require_auth();
+        Self::authorize_admin_action(&env, &config.admin, "upgrade");
 
         let delay: u32 = env
             .storage()
@@ -9804,7 +9882,7 @@ impl LendingPoolContract {
     /// run version-specific storage migrations.  Admin-only.
     pub fn migrate(env: Env) -> Result<(), PoolError> {
         let config = Self::read_config(&env)?;
-        config.admin.require_auth();
+        Self::authorize_admin_action(&env, &config.admin, "migrate");
 
         let ver: u32 = env
             .storage()
@@ -9964,7 +10042,7 @@ impl LendingPoolContract {
     ) -> Result<(), PoolError> {
         Self::check_not_paused(&env)?;
         let config = Self::read_config(&env)?;
-        config.admin.require_auth();
+        Self::authorize_admin_action(&env, &config.admin, "open_credit_line");
 
         if approved_limit <= 0 {
             return Err(PoolError::InvalidAmount);
@@ -10862,7 +10940,7 @@ mod test {
         env.ledger().set_sequence_number(deadline + 300);
 
         let daily_bps = client.get_daily_penalty_bps() as i128;
-        let penalty = sched.monthly_amount * daily_bps * 4 / 10_000;
+        let penalty = round_up_div(sched.monthly_amount * daily_bps * 4, BPS_SCALE as i128);
         assert!(penalty > 0);
 
         // Paying only the installment (without the accrued penalty) is rejected.
@@ -10896,7 +10974,7 @@ mod test {
         env.ledger().set_sequence_number(deadline + 100);
 
         // days_overdue = (100 / 100) + 1 = 2, at the configured 100 bps/day.
-        let penalty = sched.monthly_amount * 100 * 2 / 10_000;
+        let penalty = round_up_div(sched.monthly_amount * 100 * 2, BPS_SCALE as i128);
         let res = client.try_repay(&borrower, &loan_id, &sched.monthly_amount);
         assert_eq!(res.unwrap_err(), Ok(PoolError::InvalidAmount));
         client.repay(&borrower, &loan_id, &(sched.monthly_amount + penalty));
@@ -13916,7 +13994,7 @@ mod test {
     /// The application fee owed on a `principal`-sized application, restating
     /// the contract's own arithmetic so the tests do not hardcode amounts.
     fn app_fee_of(principal: i128) -> i128 {
-        (principal * APP_FEE_BPS as i128) / 10_000
+        round_up_div(principal * APP_FEE_BPS as i128, BPS_SCALE as i128)
     }
 
     /// Everything an application-fee test needs: a client, a token client, a
@@ -16522,6 +16600,13 @@ mod test {
             let (borrower, loan_id, client) = setup_refinanceable_loan(&env, 50);
             let config = client.get_pool_config();
             let token = token::Client::new(&env, &config.token);
+            let debt = client.get_loan_info(&loan_id).outstanding_debt;
+            let adjustment = (debt % 100 - 1).rem_euclid(100);
+            if adjustment > 0 {
+                client.pay_principal(&borrower, &loan_id, &adjustment);
+            }
+            let debt = client.get_loan_info(&loan_id).outstanding_debt;
+            assert_eq!(debt % 100, 1);
             let pool_before = token.balance(&client.address);
             let treasury_before = token.balance(&config.treasury_address);
             let borrower_before = token.balance(&borrower);
@@ -16531,7 +16616,7 @@ mod test {
             client.request_refinance(&loan_id, &500, &12);
             client.execute_refinance(&loan_id);
 
-            let fee = client.get_loan_info(&loan_id).outstanding_debt / 100;
+            let fee = round_up_div(debt, 100);
             assert!(fee > 0);
             let treasury_fee = fee * treasury_bps as i128 / 10_000;
             let pool_fee = fee - treasury_fee;
@@ -17329,7 +17414,10 @@ mod test {
 
     /// The standard penalty owed on a prepayment of `amount`.
     fn expected_penalty(amount: i128) -> i128 {
-        (amount * PREPAYMENT_PENALTY_BPS as i128) / BPS_SCALE as i128
+        round_up_div(
+            amount * PREPAYMENT_PENALTY_BPS as i128,
+            BPS_SCALE as i128,
+        )
     }
 
     /// The feature at its best: a long-standing escrow relationship clears the

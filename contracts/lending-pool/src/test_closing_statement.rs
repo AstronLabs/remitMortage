@@ -95,7 +95,10 @@ fn closing_statement_records_early_payoff_prepayment_penalty() {
     // Pay off immediately in 1 shot (ahead of 12-month schedule) -> triggers 1% prepayment penalty.
     let remaining = current_payoff_amount(&env, client, &loan_id);
     // The fee is a share of the remaining principal, not of accrued interest.
-    let expected_penalty = (50_000 * PREPAYMENT_PENALTY_BPS as i128) / BPS_SCALE as i128;
+    let expected_penalty = round_up_div(
+        50_000 * PREPAYMENT_PENALTY_BPS as i128,
+        BPS_SCALE as i128,
+    );
     client.repay(&borrower, &loan_id, &remaining);
 
     assert!(has_event(&env, "loan_closed"));

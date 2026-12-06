@@ -140,7 +140,7 @@ proptest! {
         deposited in 1i128..=50_000_0000000i128,
         penalty_bps in 0u32..=10_000u32,
     ) {
-        let penalty = (deposited * penalty_bps as i128) / 10_000;
+        let penalty = round_up_div(deposited * penalty_bps as i128, 10_000);
         let refund = deposited - penalty;
 
         prop_assert!(penalty >= 0, "penalty must be non-negative");
