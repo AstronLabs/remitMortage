@@ -172,12 +172,30 @@ fn assumption_fee_loan<'a>(
     token: &Address,
     borrower_b_funds: i128,
 ) -> (BytesN<32>, Address) {
+    assumption_fee_loan_with_principal(
+        env,
+        investor,
+        client,
+        token,
+        borrower_b_funds,
+        50_000_0000000i128,
+    )
+}
+
+fn assumption_fee_loan_with_principal<'a>(
+    env: &'a Env,
+    investor: &Address,
+    client: &LendingPoolContractClient<'a>,
+    token: &Address,
+    borrower_b_funds: i128,
+    principal: i128,
+) -> (BytesN<32>, Address) {
     let borrower_a = Address::generate(env);
     let borrower_b = Address::generate(env);
     let loan_id = BytesN::from_array(env, &[61u8; 32]);
     StellarAssetClient::new(env, token).mint(&borrower_b, &borrower_b_funds);
     client.deposit(investor, &100_000_0000000i128, &Tranche::Senior);
-    client.request_loan(&borrower_a, &loan_id, &50_000_0000000i128);
+    client.request_loan(&borrower_a, &loan_id, &principal);
     client.approve_loan(&loan_id);
     client.request_loan_assumption(&loan_id, &borrower_b);
     (loan_id, borrower_b)
@@ -199,7 +217,10 @@ fn test_assumption_fee_at_cap_boundary_charges_exactly_cap() {
     let treasury_before = token_client.balance(&treasury);
     client.assume_loan(&loan_id, &borrower_b);
 
-    let expected = 50_000_0000000i128 * cap as i128 / 10_000;
+    let expected = round_up_div(
+        50_000_0000000i128 * cap as i128,
+        BPS_SCALE as i128,
+    );
     assert_eq!(token_client.balance(&treasury) - treasury_before, expected);
     assert_eq!(
         token_client.balance(&borrower_b),
@@ -240,8 +261,37 @@ fn test_assumption_fee_well_under_cap() {
     let treasury_before = token_client.balance(&treasury);
     client.assume_loan(&loan_id, &borrower_b);
 
-    let expected = 50_000_0000000i128 * 50 / 10_000;
+    let expected = round_up_div(
+        50_000_0000000i128 * 50,
+        BPS_SCALE as i128,
+    );
     assert_eq!(token_client.balance(&treasury) - treasury_before, expected);
+}
+
+#[test]
+fn assumption_fee_rounds_up_on_a_remainder() {
+    let env = Env::default();
+    env.mock_all_auths_allowing_non_root_auth();
+    let (_admin, investor, treasury, token, client) = setup_pool_for_assumption(&env);
+    let principal = 500_000_000_001_i128;
+    client.set_assumption_fee(&1);
+    let (loan_id, borrower_b) = assumption_fee_loan_with_principal(
+        &env,
+        &investor,
+        &client,
+        &token,
+        100_000_000_000_i128,
+        principal,
+    );
+    let token_client = soroban_sdk::token::TokenClient::new(&env, &token);
+    let treasury_before = token_client.balance(&treasury);
+
+    client.assume_loan(&loan_id, &borrower_b);
+
+    assert_eq!(
+        token_client.balance(&treasury) - treasury_before,
+        round_up_div(principal, BPS_SCALE as i128)
+    );
 }
 
 #[test]

@@ -18,7 +18,7 @@
 //! so an immediate withdrawal lands in tier 1, and each tier boundary is an
 //! exact multiple of `LEDGERS_PER_MONTH` (= 100 in test builds).
 //!
-//! penalty = deposited * penalty_bps / 10_000   (integer division, BPS).
+//! penalty = ceil(deposited * penalty_bps / 10_000)   (BPS).
 //!
 //! These tests pin the rate selected at each tier boundary, confirm a zero-rate
 //! tier yields no penalty after the lockup has elapsed, and check the BPS math
@@ -41,6 +41,15 @@ fn setup(
     tier_bps: (u32, u32, u32, u32),
     min_duration_ledgers: u32,
 ) -> (EscrowContractClient<'_>, Address, Symbol) {
+    setup_with_deposit(env, DEPOSIT, tier_bps, min_duration_ledgers)
+}
+
+fn setup_with_deposit(
+    env: &Env,
+    deposit_amount: i128,
+    tier_bps: (u32, u32, u32, u32),
+    min_duration_ledgers: u32,
+) -> (EscrowContractClient<'_>, Address, Symbol) {
     let admin = Address::generate(env);
     let borrower = Address::generate(env);
     let lending_pool = Address::generate(env);
@@ -49,7 +58,7 @@ fn setup(
     let token_admin = Address::generate(env);
     let token_id = env.register_stellar_asset_contract_v2(token_admin.clone());
     let token_address = token_id.address();
-    StellarAssetClient::new(env, &token_address).mint(&borrower, &(DEPOSIT * 10));
+    StellarAssetClient::new(env, &token_address).mint(&borrower, &(deposit_amount * 10));
 
     let contract_id = env.register(EscrowContract, ());
     let client = EscrowContractClient::new(env, &contract_id);
@@ -59,7 +68,7 @@ fn setup(
         admin,
         token: token_address,
         lending_pool,
-        savings_target: DEPOSIT * 5,
+        savings_target: deposit_amount * 5,
         max_duration_ledgers: 518_400,
         early_withdrawal_penalty_bps: t1,
         min_duration_ledgers,
@@ -75,14 +84,14 @@ fn setup(
     });
 
     let goal_id = Symbol::new(env, "land");
-    client.deposit(&borrower, &goal_id, &DEPOSIT);
+    client.deposit(&borrower, &goal_id, &deposit_amount);
 
     (client, borrower, goal_id)
 }
 
-/// penalty = deposited * bps / 10_000; refund = deposited - penalty.
-fn expected_refund(bps: u32) -> i128 {
-    DEPOSIT - (DEPOSIT * bps as i128) / 10_000
+/// The penalty rounds up because the escrow retains it.
+fn expected_refund(deposit: i128, bps: u32) -> i128 {
+    deposit - round_up_div(deposit * bps as i128, 10_000)
 }
 
 #[test]
@@ -94,7 +103,7 @@ fn immediate_withdraw_charges_maximum_tier1_penalty() {
 
     // No ledgers advanced => months_elapsed == 1 => tier1.
     let refund = client.withdraw(&borrower, &goal_id);
-    assert_eq!(refund, expected_refund(500));
+    assert_eq!(refund, expected_refund(DEPOSIT, 500));
 }
 
 #[test]
@@ -109,7 +118,7 @@ fn withdraw_at_tier2_transition_block_uses_tier2_rate() {
     advance_ledger_sequence(&env, 1);
 
     let refund = client.withdraw(&borrower, &goal_id);
-    assert_eq!(refund, expected_refund(300));
+    assert_eq!(refund, expected_refund(DEPOSIT, 300));
 }
 
 #[test]
@@ -131,7 +140,7 @@ fn tier_boundaries_select_the_correct_rate() {
         let refund = client.withdraw(&borrower, &goal_id);
         assert_eq!(
             refund,
-            expected_refund(expected_bps),
+            expected_refund(DEPOSIT, expected_bps),
             "wrong rate at {} ledgers elapsed",
             elapsed
         );
@@ -147,7 +156,7 @@ fn one_ledger_before_tier_boundary_keeps_previous_rate() {
     // 1 ledger before the tier2 boundary => still tier1.
     advance_ledger_sequence(&env, LEDGERS_PER_MONTH * 2 - 1);
     let refund = client.withdraw(&borrower, &goal_id);
-    assert_eq!(refund, expected_refund(500));
+    assert_eq!(refund, expected_refund(DEPOSIT, 500));
 }
 
 #[test]
@@ -167,22 +176,32 @@ fn withdraw_after_lockup_with_zero_tier4_rate_charges_no_penalty() {
 }
 
 #[test]
+fn withdraw_rounds_a_remainder_up_in_the_escrow_favor() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let deposit = 10_001;
+    let (client, borrower, goal_id) = setup_with_deposit(&env, deposit, (1, 0, 0, 0), 0);
+
+    assert_eq!(client.withdraw(&borrower, &goal_id), 9_999);
+}
+
+#[test]
 fn bps_math_is_exact_and_overflow_free_for_large_deposits() {
     // Validate the penalty formula directly against the contract's integer math
-    // for a near-maximal i128 deposit. penalty = amount * bps / 10_000 must not
-    // overflow (i128 headroom) nor silently truncate beyond integer division.
+    // for a near-maximal i128 deposit. The percentage must not overflow or
+    // round down when it has a fractional stroop.
     let amount: i128 = 1_000_000_000_000_000_000; // 1e18 stroops
     let bps: u32 = 250; // 2.5%
 
     // i128::MAX ≈ 1.7e38, so amount * bps ≈ 2.5e20 — far below overflow.
-    let penalty = (amount * bps as i128) / 10_000;
+    let penalty = round_up_div(amount * bps as i128, 10_000);
     assert_eq!(penalty, 25_000_000_000_000_000); // exactly 2.5%
     assert_eq!(amount - penalty, 975_000_000_000_000_000);
 
     // The multiply must not overflow even at the largest deposit the formula
     // can accept without wrapping: amount <= i128::MAX / 10_000.
     let max_safe = i128::MAX / 10_000;
-    let checked = max_safe.checked_mul(9_999).map(|v| v / 10_000);
+    let checked = max_safe.checked_mul(9_999).map(|v| round_up_div(v, 10_000));
     assert!(
         checked.is_some(),
         "penalty multiply overflowed for max deposit"

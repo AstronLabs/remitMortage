@@ -96,6 +96,15 @@ const DEFAULT_HARDSHIP_WINDOW_LEDGERS: u32 = 120_960;
 /// keeper cannot be used to force an unbounded amount of work.
 const MAX_TTL_KEEPER_BATCH: u32 = 20;
 
+fn round_up_div(numerator: i128, denominator: i128) -> i128 {
+    let quotient = numerator / denominator;
+    if numerator % denominator > 0 {
+        quotient.saturating_add(1)
+    } else {
+        quotient
+    }
+}
+
 // Use a small constant in tests so ledger advances stay well within instance TTL.
 #[cfg(not(test))]
 const LEDGERS_PER_MONTH: u32 = 518_400; // ~30 days in production
@@ -770,7 +779,7 @@ impl EscrowContract {
             let accrued_yield = amount_withdrawn.saturating_sub(record.deposited).max(0);
 
             // Calculate penalty and refund.
-            let penalty = (record.deposited * penalty_bps as i128) / 10_000;
+            let penalty = round_up_div(record.deposited * penalty_bps as i128, 10_000);
             let refund = (record.deposited - penalty) + accrued_yield;
 
             // Transfer refund back to borrower.
