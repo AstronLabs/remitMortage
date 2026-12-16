@@ -1,6 +1,31 @@
 // Copyright (c) 2026 RemitMortgage Protocol Contributors
 // SPDX-License-Identifier: MIT
 
+import { AppError } from "../errors/catalog.js";
+import {
+  approveUpcomingPaymentAdjustment,
+  clearUpcomingPaymentAdjustment,
+  computeScheduledPaymentBreakdown,
+  DEFAULT_LOAN_TERM_MONTHS,
+  DEFAULT_SCHEDULED_LATE_FEE,
+  executeScheduledPayment,
+  getUpcomingPaymentAdjustment,
+  listRecordedScheduledPayments,
+  previewNextScheduledPayment,
+  resetPaymentPreviewState,
+} from "../services/paymentPreview.js";
+
+export {
+  clearUpcomingPaymentAdjustment,
+  computeScheduledPaymentBreakdown,
+  DEFAULT_LOAN_TERM_MONTHS,
+  DEFAULT_SCHEDULED_LATE_FEE,
+  executeScheduledPayment,
+  getUpcomingPaymentAdjustment,
+  listRecordedScheduledPayments,
+  resetPaymentPreviewState,
+};
+
 import { Router, Request, Response } from "express";
 import { StrKey } from "@stellar/stellar-sdk";
 import logger from "../utils/logger.js";
@@ -997,5 +1022,89 @@ loanRouter.post("/:id/comments", async (req, res) => {
   } catch (err: any) {
     logger.error("Create comment error", { err });
     return res.status(500).json({ error: "failed_to_create_comment" });
+  }
+});
+
+// ── Next Scheduled Payment Breakdown Preview (issue #1197) ─────────────────
+
+loanRouter.get("/:id/next-payment-preview", async (req, res) => {
+  const id = String(req.params?.id ?? "");
+  const owned = await requireLoanOwnership(req as AuthenticatedRequest, res, id);
+  if (!owned) return;
+
+  try {
+    const loan = await prisma.loanApplication.findFirst({
+      where: { id, deletedAt: null },
+    });
+    if (!loan) {
+      return res.status(404).json({ error: "not_found", code: "NOT_FOUND", message: "Loan not found" });
+    }
+    if (!loan.dueDate) {
+      return res.status(409).json({
+        error: "no_scheduled_payment",
+        code: "CONFLICT",
+        message: "Loan does not have an upcoming scheduled payment yet.",
+      });
+    }
+
+    const asOfQuery = typeof req.query.asOf === "string" ? req.query.asOf : undefined;
+    const remainingTermMonths =
+      typeof req.query.remainingTermMonths === "string"
+        ? Number(req.query.remainingTermMonths)
+        : undefined;
+
+    const preview = previewNextScheduledPayment(
+      {
+        loanId: loan.id,
+        principal: Number(loan.principal),
+        interestRateBps: Number(loan.interestRateBps ?? 800),
+        remainingTermMonths:
+          remainingTermMonths !== undefined && Number.isFinite(remainingTermMonths)
+            ? remainingTermMonths
+            : undefined,
+        dueDate: loan.dueDate,
+        gracePeriodEndsAt: loan.gracePeriodEndsAt,
+        lateFeeBalance: Number(loan.lateFeeBalance ?? 0),
+        version: Number(loan.version ?? 1),
+      },
+      { asOf: asOfQuery }
+    );
+
+    return res.json({ preview });
+  } catch (err) {
+    if (err instanceof AppError) {
+      return res.status(err.statusCode).json({ error: "validation", code: err.code, message: err.message });
+    }
+    logger.error("Next payment preview error", { err, loanId: id });
+    return res.status(500).json({ error: "failed_to_preview_payment" });
+  }
+});
+
+loanRouter.post("/:id/next-payment-adjustments", async (req, res) => {
+  const id = String(req.params?.id ?? "");
+  const owned = await requireLoanAdmin(req as AuthenticatedRequest, res, id);
+  if (!owned) return;
+
+  try {
+    const adjustment = approveUpcomingPaymentAdjustment(id, {
+      skipApproved:
+        typeof req.body?.skipApproved === "boolean" ? req.body.skipApproved : undefined,
+      gracePeriodDays:
+        req.body?.gracePeriodDays !== undefined ? Number(req.body.gracePeriodDays) : undefined,
+      gracePeriodEndsAt:
+        typeof req.body?.gracePeriodEndsAt === "string" ? req.body.gracePeriodEndsAt : undefined,
+      feeAdjustment:
+        req.body?.feeAdjustment !== undefined ? Number(req.body.feeAdjustment) : undefined,
+      reason: typeof req.body?.reason === "string" ? req.body.reason : undefined,
+      approvedBy: (req as AuthenticatedRequest).user?.walletAddress ?? "admin",
+    });
+
+    return res.json({ loanId: id, adjustment });
+  } catch (err) {
+    if (err instanceof AppError) {
+      return res.status(err.statusCode).json({ error: "validation", code: err.code, message: err.message });
+    }
+    logger.error("Approve next payment adjustment error", { err, loanId: id });
+    return res.status(500).json({ error: "failed_to_update_payment_adjustment" });
   }
 });
