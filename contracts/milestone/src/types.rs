@@ -175,4 +175,6 @@ pub enum DataKey {
     /// Accumulated token balance available to fund performance bonuses,
     /// held by this contract separately from any loan capital.
     BonusPool,
+    /// Admin-set order of a loan's milestones, keyed by loan ID.
+    MilestoneOrder(BytesN<32>),
 }
