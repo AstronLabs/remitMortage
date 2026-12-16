@@ -27,6 +27,7 @@ import {
   REFERRAL_QUERY_PARAM,
 } from "@/lib/referralApi";
 import { Illustration } from "@/components/illustrations/Illustration";
+import AddressBookPicker from "@/components/AddressBookPicker";
 
 const STEPS = ["Connect Wallet", "Verify History", "Set Goal", "Documents", "Submit Application"];
 const FIELD_STEPS: Record<keyof OnboardingFormValues, number> = {
@@ -493,6 +494,15 @@ export default function OnboardingWizard() {
                   </button>
                 </div>
               )}
+            />
+            <AddressBookPicker
+              owner={publicKey}
+              currentAddress={watchedRecipient ?? ""}
+              disabled={isLoading || isVerified}
+              onSelect={(address) => {
+                setValue("recipientAddress", address, { shouldValidate: true, shouldDirty: true });
+                store.getState().setRecipientAddress(address);
+              }}
             />
             {errors.recipientAddress && (
               <p id="recipientAddress-error" className="text-red-400 text-xs">

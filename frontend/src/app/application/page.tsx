@@ -15,6 +15,7 @@ import { track } from "@/lib/analytics";
 import { announce } from "@/lib/announcer";
 import { useUnsavedChangesGuard } from "@/hooks/useUnsavedChangesGuard";
 import UnsavedChangesDialog from "@/components/forms/UnsavedChangesDialog";
+import ReferenceContactsStep from "@/components/ReferenceContactsStep";
 
 const Navbar = dynamic(() => import("@/components/Navbar"), { ssr: false });
 
@@ -46,6 +47,9 @@ function ApplicationPageInner() {
       .then((data) => setApplications(Array.isArray(data) ? data : []))
       .catch(() => setApplications([]));
   }, [publicKey]);
+
+  // The optional reference-contact step belongs to the newest application still in underwriting.
+  const inUnderwriting = applications.find((application) => application.status.toLowerCase() === "pending");
 
   async function submit(event: React.FormEvent) {
     event.preventDefault();
@@ -154,6 +158,7 @@ function ApplicationPageInner() {
             ))}
           </aside>
         </div>
+        {inUnderwriting && <ReferenceContactsStep key={inUnderwriting.id} applicationId={inUnderwriting.id} />}
         <section className="rm-list-section">
           <div className="rm-section-row">
             <div>
