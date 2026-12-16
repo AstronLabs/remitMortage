@@ -11,6 +11,7 @@
 #![allow(unused_imports, unused_variables)]
 
 use crate::storage_key_check::{assert_storage_keys, key_cases};
+use crate::liquidity_reserve::ReserveKey;
 use crate::types::{DataKey, FeatureKey, PauseGroup, Tranche};
 use soroban_sdk::{testutils::Address as _, Address, BytesN, Env, Symbol};
 
@@ -123,11 +124,18 @@ fn test_storage_keys_do_not_collide() {
         UtilizationPauseThresholdBps,
         UtilizationAutoPaused,
     ));
+    cases.extend(key_cases!(&env, ReserveKey;
+        MinLiquidityReserveBps,
+    ));
 
     let types_src = include_str!("types.rs");
     assert_storage_keys(
         "lending-pool",
-        &[("DataKey", types_src), ("FeatureKey", types_src)],
+        &[
+            ("DataKey", types_src),
+            ("FeatureKey", types_src),
+            ("ReserveKey", include_str!("liquidity_reserve.rs")),
+        ],
         &cases,
     );
 }

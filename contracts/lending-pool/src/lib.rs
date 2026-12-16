@@ -16,6 +16,7 @@ mod amount_validation;
 
 mod errors;
 mod events;
+mod liquidity_reserve;
 mod types;
 
 #[cfg(test)]
@@ -124,6 +125,9 @@ mod test_request_cooldown;
 
 #[cfg(test)]
 mod test_repayment_reference;
+
+#[cfg(test)]
+mod test_liquidity_reserve;
 
 pub use crate::errors::{BatchRepayError, LoanAssumptionError, PoolError, RateAdjustmentError};
 use crate::events::emit_event;
@@ -3541,6 +3545,8 @@ impl LendingPoolContract {
         if liquidity - active_commitments < loan.principal {
             return Err(PoolError::InsufficientLiquidity);
         }
+        // Keep the configured minimum reserve unlent.
+        liquidity_reserve::check_reserve(&env, liquidity, active_commitments, loan.principal)?;
 
         // Transition to approved and generate a repayment schedule.
         // Calculate simple interest and distribute over default duration.
