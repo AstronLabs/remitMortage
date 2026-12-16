@@ -11,6 +11,7 @@
 #![allow(unused_imports, unused_variables)]
 
 use crate::storage_key_check::{assert_storage_keys, key_cases};
+use crate::cooling_off::CoolingOffKey;
 use crate::liquidity_reserve::ReserveKey;
 use crate::types::{DataKey, FeatureKey, PauseGroup, Tranche};
 use soroban_sdk::{testutils::Address as _, Address, BytesN, Env, Symbol};
@@ -127,6 +128,10 @@ fn test_storage_keys_do_not_collide() {
     cases.extend(key_cases!(&env, ReserveKey;
         MinLiquidityReserveBps,
     ));
+    cases.extend(key_cases!(&env, CoolingOffKey;
+        CoolingOffLedgers,
+        FirstDeposit(a.clone()),
+    ));
 
     let types_src = include_str!("types.rs");
     assert_storage_keys(
@@ -135,6 +140,7 @@ fn test_storage_keys_do_not_collide() {
             ("DataKey", types_src),
             ("FeatureKey", types_src),
             ("ReserveKey", include_str!("liquidity_reserve.rs")),
+            ("CoolingOffKey", include_str!("cooling_off.rs")),
         ],
         &cases,
     );
