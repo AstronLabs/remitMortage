@@ -149,6 +149,9 @@ pub enum LoanAssumptionError {
     AssumptionFeeCapExceeded = 8,
     /// The pool has not been initialized.
     NotInitialized = 9,
+    /// An admin must call `approve_loan_assumption` before this request can
+    /// be finalized with `assume_loan`.
+    NotApproved = 10,
 }
 
 /// Errors returned by `repay_batch`. Kept apart from [`PoolError`] because

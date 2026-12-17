@@ -827,6 +827,11 @@ pub enum PoolExtKey {
     /// Ledger timestamp (seconds) of a borrower's most recent rejected or
     /// cancelled loan request. Cleared by `clear_loan_request_cooldown`.
     LastRequestEndedAt(Address),
+    /// Admin approval flag for a pending loan assumption request, keyed by
+    /// loan ID. Set by `approve_loan_assumption`; `assume_loan` requires this
+    /// to be set before it will transfer the loan. Cleared when the
+    /// assumption completes or is cancelled.
+    LoanAssumptionApproved(BytesN<32>),
 }
 
 /// Borrower risk tier, derived from the anchored verification score. Lower

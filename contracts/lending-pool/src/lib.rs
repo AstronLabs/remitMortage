@@ -7998,6 +7998,15 @@ impl LendingPoolContract {
             return Err(LoanAssumptionError::AssumptionNotAuthorized);
         }
 
+        if !env
+            .storage()
+            .persistent()
+            .get(&PoolExtKey::LoanAssumptionApproved(loan_id.clone()))
+            .unwrap_or(false)
+        {
+            return Err(LoanAssumptionError::NotApproved);
+        }
+
         // Dual authorization enforcement
         loan.borrower.require_auth();
         new_borrower.require_auth();
@@ -8034,10 +8043,38 @@ impl LendingPoolContract {
         loan.borrower = new_borrower;
         Self::set_loan(&env, &loan_id, &loan);
 
-        // Remove pending assumption request
+        // Remove pending assumption request and its admin approval flag
         env.storage()
             .persistent()
-            .remove(&DataKey::LoanAssumption(loan_id));
+            .remove(&DataKey::LoanAssumption(loan_id.clone()));
+        env.storage()
+            .persistent()
+            .remove(&PoolExtKey::LoanAssumptionApproved(loan_id));
+        Ok(())
+    }
+
+    /// Admin approves a pending loan assumption request, allowing
+    /// `assume_loan` to finalize it. Must be called after
+    /// `request_loan_assumption` and before `assume_loan`.
+    pub fn approve_loan_assumption(
+        env: Env,
+        loan_id: BytesN<32>,
+    ) -> Result<(), LoanAssumptionError> {
+        Self::check_not_paused(&env).map_err(|_| LoanAssumptionError::ContractPaused)?;
+        let config = Self::read_config(&env).map_err(|_| LoanAssumptionError::NotInitialized)?;
+        Self::authorize_admin_action(&env, &config.admin, "approve_loan_assumption");
+
+        if !env
+            .storage()
+            .persistent()
+            .has(&DataKey::LoanAssumption(loan_id.clone()))
+        {
+            return Err(LoanAssumptionError::AssumptionNotFound);
+        }
+
+        env.storage()
+            .persistent()
+            .set(&PoolExtKey::LoanAssumptionApproved(loan_id), &true);
         Ok(())
     }
 
@@ -8106,7 +8143,10 @@ impl LendingPoolContract {
 
         env.storage()
             .persistent()
-            .remove(&DataKey::LoanAssumption(loan_id));
+            .remove(&DataKey::LoanAssumption(loan_id.clone()));
+        env.storage()
+            .persistent()
+            .remove(&PoolExtKey::LoanAssumptionApproved(loan_id));
         Ok(())
     }
 

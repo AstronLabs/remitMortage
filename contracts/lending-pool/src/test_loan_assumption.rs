@@ -86,12 +86,76 @@ fn test_request_and_assume_loan_success() {
     assert_eq!(assumption.proposed_borrower, borrower_b);
 
     // Finalize assumption
+    client.approve_loan_assumption(&loan_id);
     client.assume_loan(&loan_id, &borrower_b);
 
     // Verify ownership transferred to borrower_b and assumption request cleared
     let loan_after = client.get_loan_info(&loan_id);
     assert_eq!(loan_after.borrower, borrower_b);
     assert_eq!(client.get_loan_assumption(&loan_id), None);
+
+    // Balance and rate are unchanged by the assumption itself. (Term lives
+    // in the separate LoanSchedule storage key, which assume_loan never
+    // touches, so it is unaffected too.)
+    assert_eq!(loan_after.principal, loan_before.principal);
+    assert_eq!(loan_after.repaid, loan_before.repaid);
+    assert_eq!(loan_after.outstanding_debt, loan_before.outstanding_debt);
+    assert_eq!(loan_after.interest_rate_bps, loan_before.interest_rate_bps);
+}
+
+#[test]
+fn test_assume_loan_fails_without_admin_approval() {
+    let env = Env::default();
+    env.mock_all_auths_allowing_non_root_auth();
+
+    let (_admin, investor, _treasury, _token, client) = setup_pool_for_assumption(&env);
+    let borrower_a = Address::generate(&env);
+    let borrower_b = Address::generate(&env);
+    let loan_id = BytesN::from_array(&env, &[55u8; 32]);
+
+    client.deposit(&investor, &100_000_0000000i128, &Tranche::Senior);
+    client.request_loan(&borrower_a, &loan_id, &50_000_0000000i128);
+    client.approve_loan(&loan_id);
+
+    client.request_loan_assumption(&loan_id, &borrower_b);
+
+    // No admin approval yet: assume_loan must be refused.
+    let res = client.try_assume_loan(&loan_id, &borrower_b);
+    assert_eq!(res.err().unwrap().unwrap(), LoanAssumptionError::NotApproved);
+
+    // Ownership is unchanged.
+    assert_eq!(client.get_loan_info(&loan_id).borrower, borrower_a);
+
+    // Once approved, the same call succeeds.
+    client.approve_loan_assumption(&loan_id);
+    client.assume_loan(&loan_id, &borrower_b);
+    assert_eq!(client.get_loan_info(&loan_id).borrower, borrower_b);
+}
+
+#[test]
+fn test_cancelling_assumption_clears_admin_approval() {
+    let env = Env::default();
+    env.mock_all_auths_allowing_non_root_auth();
+
+    let (_admin, investor, _treasury, _token, client) = setup_pool_for_assumption(&env);
+    let borrower_a = Address::generate(&env);
+    let borrower_b = Address::generate(&env);
+    let borrower_c = Address::generate(&env);
+    let loan_id = BytesN::from_array(&env, &[56u8; 32]);
+
+    client.deposit(&investor, &100_000_0000000i128, &Tranche::Senior);
+    client.request_loan(&borrower_a, &loan_id, &50_000_0000000i128);
+    client.approve_loan(&loan_id);
+
+    client.request_loan_assumption(&loan_id, &borrower_b);
+    client.approve_loan_assumption(&loan_id);
+    client.cancel_loan_assumption(&loan_id);
+
+    // A fresh request for a different proposed borrower must require its
+    // own, fresh admin approval — the earlier approval must not carry over.
+    client.request_loan_assumption(&loan_id, &borrower_c);
+    let res = client.try_assume_loan(&loan_id, &borrower_c);
+    assert_eq!(res.err().unwrap().unwrap(), LoanAssumptionError::NotApproved);
 }
 
 #[test]
@@ -198,6 +262,7 @@ fn assumption_fee_loan_with_principal<'a>(
     client.request_loan(&borrower_a, &loan_id, &principal);
     client.approve_loan(&loan_id);
     client.request_loan_assumption(&loan_id, &borrower_b);
+    client.approve_loan_assumption(&loan_id);
     (loan_id, borrower_b)
 }
 
