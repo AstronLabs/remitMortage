@@ -16,10 +16,8 @@ mod amount_validation;
 
 mod errors;
 mod events;
-mod pause_reason;
-mod referral;
-mod servicing_transfer;
-mod hardship_extension;
+mod cooling_off;
+mod liquidity_reserve;
 mod types;
 
 #[cfg(test)]
@@ -130,13 +128,10 @@ mod test_request_cooldown;
 mod test_repayment_reference;
 
 #[cfg(test)]
-mod test_pause_reason;
+mod test_liquidity_reserve;
 
 #[cfg(test)]
-mod test_referral;
-
-#[cfg(test)]
-mod test_servicing_transfer;
+mod test_cooling_off;
 
 pub use crate::errors::{BatchRepayError, LoanAssumptionError, PoolError, RateAdjustmentError};
 use crate::events::emit_event;
@@ -2698,7 +2693,8 @@ impl LendingPoolContract {
         Self::check_function_not_paused(&env, PauseGroup::Deposits)?;
         Self::check_whitelist(&env, &investor)?;
         investor.require_auth();
-        Self::non_reentrant(&env, || {
+        let first = cooling_off::is_first_deposit(&env, &investor);
+        let result = Self::non_reentrant(&env, || {
             let config = Self::read_config(&env)?;
             // Dust guard. Checked before the token transfer and before any storage
             // write, so a rejected deposit leaves the pool exactly as it was.
@@ -2792,7 +2788,11 @@ impl LendingPoolContract {
             }
 
             Ok(())
-        })
+        });
+        if result.is_ok() && first {
+            cooling_off::record_first_deposit(&env, &investor, amount, &tranche);
+        }
+        result
     }
 
     pub fn deposit(
@@ -3554,6 +3554,8 @@ impl LendingPoolContract {
         if liquidity - active_commitments < loan.principal {
             return Err(PoolError::InsufficientLiquidity);
         }
+        // Keep the configured minimum reserve unlent.
+        liquidity_reserve::check_reserve(&env, liquidity, active_commitments, loan.principal)?;
 
         // Transition to approved and generate a repayment schedule.
         // Calculate simple interest and distribute over default duration.

@@ -15,6 +15,7 @@ mod test_storage_keys;
 mod amount_validation;
 
 mod auto_deposit;
+mod funding_source;
 mod errors;
 mod events;
 mod token_utils;
@@ -58,6 +59,9 @@ mod test_event_versions;
 
 #[cfg(test)]
 mod test_zero_amount;
+
+#[cfg(test)]
+mod test_funding_source;
 
 pub use crate::errors::EscrowError;
 use crate::events::emit_event;
