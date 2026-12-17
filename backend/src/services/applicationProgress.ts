@@ -98,12 +98,13 @@ export async function getApplicationProgress(stellarAddress: string): Promise<Ap
 
 export async function saveApplicationProgress(
   stellarAddress: string,
-  input: ProgressInput
+  input: ProgressInput,
+  acquisitionChannel?: string
 ): Promise<ApplicationProgress> {
   const fields = { step: input.step, totalSteps: input.totalSteps, data: input.data };
   const record = await delegate().upsert({
     where: { stellarAddress },
-    create: { stellarAddress, ...fields },
+    create: { stellarAddress, ...fields, acquisitionChannel },
     update: fields,
   });
   return mapProgress(record);

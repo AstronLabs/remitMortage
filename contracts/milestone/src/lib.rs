@@ -11,6 +11,7 @@ mod storage_key_check;
 mod test_storage_keys;
 
 mod errors;
+mod milestone_order;
 #[cfg(test)]
 mod state_machine;
 mod types;

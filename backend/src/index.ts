@@ -62,7 +62,12 @@ import {
   feeWaiverAdminRouter,
   feeWaiverBorrowerRouter,
 } from "./routes/feeWaiver.js";
+import {
+  statementDisputeLoanRouter,
+  statementDisputeAdminRouter,
+} from "./routes/statementDispute.js";
 import { rateSheetAdminRouter } from "./routes/rateSheet.js";
+import { fallbackPaymentRouter } from "./routes/fallbackPayment.js";
 import { notificationTemplatesAdminRouter } from "./routes/notificationTemplates.js";
 import { adminSearchRouter } from "./routes/adminSearch.js";
 import { adminLatencyRouter } from "./routes/adminLatency.js";
@@ -342,9 +347,11 @@ app.use("/api/verification", verificationLimiter, verificationRouter);
 app.use("/api/verify", verificationLimiter, verifyRouter);
 app.use("/api/borrower", mutationRateLimiter, authMiddleware, readYourWritesMiddleware, borrowerRouter);
 app.use("/api/borrower", mutationRateLimiter, authMiddleware, readYourWritesMiddleware, feeWaiverBorrowerRouter);
+app.use("/api/borrower", mutationRateLimiter, authMiddleware, readYourWritesMiddleware, fallbackPaymentRouter);
 app.use("/api/loan", mutationRateLimiter, authMiddleware, readYourWritesMiddleware, loanRouter);
 app.use("/api/loan", mutationRateLimiter, authMiddleware, readYourWritesMiddleware, loanAgreementRouter);
 app.use("/api/loan", mutationRateLimiter, authMiddleware, readYourWritesMiddleware, feeWaiverLoanRouter);
+app.use("/api/loan", mutationRateLimiter, authMiddleware, readYourWritesMiddleware, statementDisputeLoanRouter);
 app.use("/api/loan/import", mutationRateLimiter, authMiddleware, readYourWritesMiddleware, loanImportRouter);
 app.use("/api/milestone", mutationRateLimiter, milestoneRouter);
 app.use("/api/analytics", optionalAuthMiddleware, readYourWritesMiddleware, analyticsRouter);
@@ -367,6 +374,7 @@ app.use("/api/admin", authMiddleware, readYourWritesMiddleware, requireBoundDevi
 app.use("/api/admin", authMiddleware, readYourWritesMiddleware, requireBoundDevice(), adminTrustedDevicePolicyRouter);
 app.use("/api/admin", authMiddleware, readYourWritesMiddleware, requireBoundDevice(), adminRouter);
 app.use("/api/admin", authMiddleware, readYourWritesMiddleware, requireBoundDevice(), feeWaiverAdminRouter);
+app.use("/api/admin", authMiddleware, readYourWritesMiddleware, requireBoundDevice(), statementDisputeAdminRouter);
 app.use("/api/admin", authMiddleware, readYourWritesMiddleware, requireBoundDevice(), rateSheetAdminRouter);
 app.use("/api/admin", authMiddleware, readYourWritesMiddleware, requireBoundDevice(), notificationTemplatesAdminRouter);
 app.use("/api/admin", authMiddleware, readYourWritesMiddleware, requireBoundDevice(), adminSearchRouter);

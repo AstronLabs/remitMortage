@@ -99,6 +99,17 @@ pub struct AdminMultisigConfig {
     pub threshold: u32,
 }
 
+/// A proposed change to the admin-managed approval threshold, queued until
+/// its mandatory delay elapses (issue #1076).
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct PendingThresholdChange {
+    /// The proposed new threshold.
+    pub threshold: u32,
+    /// Ledger sequence at or after which the change may be applied.
+    pub execute_after: u32,
+}
+
 /// Configuration for the missed-vote slashing penalty system.
 #[contracttype]
 #[derive(Clone, Debug, PartialEq)]
@@ -189,4 +200,7 @@ pub enum DataKey {
     RotationCooldown,
     /// Ledger sequence of the last admin signer-set change (absent until first change).
     LastRotationLedger,
+    /// A queued change to the admin-managed threshold, pending its delay.
+    /// Absent means no change is pending.
+    PendingThresholdChange,
 }

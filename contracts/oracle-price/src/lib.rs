@@ -407,6 +407,12 @@ impl OraclePriceContract {
         }
     }
 
+    /// Contract version, for cross-contract compatibility checks by callers
+    /// such as the lending pool (issue #1074).
+    pub fn version(_env: Env) -> u32 {
+        1
+    }
+
     pub fn is_halted(env: Env) -> bool {
         env.storage()
             .instance()

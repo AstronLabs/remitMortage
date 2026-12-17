@@ -5,6 +5,7 @@ import { Router } from "express";
 import { prisma } from "../services/db.js";
 import { loadConfig } from "../config.js";
 import { isShuttingDown } from "../services/gracefulShutdown.js";
+import { getVerificationProviderHealthMonitor } from "../services/verificationProviderHealth.js";
 
 export const healthRouter = Router();
 
@@ -132,6 +133,19 @@ healthRouter.get("/ready", async (_req, res) => {
   res.status(ready ? 200 : 503).json({
     status: ready ? "ready" : "not_ready",
     components: { database },
+    timestamp: new Date().toISOString(),
+  });
+});
+
+healthRouter.get("/verification-providers", async (_req, res) => {
+  const monitor = getVerificationProviderHealthMonitor();
+  const providers = await monitor.checkAllOnce();
+  const allHealthy =
+    providers.identity.status === "healthy" &&
+    providers.employment.status === "healthy";
+  res.status(allHealthy ? 200 : 503).json({
+    status: allHealthy ? "ok" : "degraded",
+    providers,
     timestamp: new Date().toISOString(),
   });
 });

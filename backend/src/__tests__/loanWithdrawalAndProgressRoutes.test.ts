@@ -42,6 +42,7 @@ jest.mock("../services/offeringWatchlist.js", () => ({ notifyWatchersOfOpenedOff
 jest.mock("../jobs/kycExpiryReminder.js", () => ({ hasExpiredKycDocuments: jest.fn() }));
 jest.mock("../services/db.js", () => ({
   prisma: {
+    adminAssignment: { findUnique: jest.fn().mockResolvedValue(null) },
     applicationProgress: {
       findUnique: jest.fn(async ({ where }: any) => mockProgressRows.get(where.stellarAddress) ?? null),
       upsert: jest.fn(async ({ where, create, update }: any) => {

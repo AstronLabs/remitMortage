@@ -10,6 +10,7 @@ import { getOnboardingStore, useOnboardingState } from "@/hooks/useOnboardingSta
 import { useFormAutosave } from "@/hooks/useFormAutosave";
 import { useUnsavedChangesGuard } from "@/hooks/useUnsavedChangesGuard";
 import UnsavedChangesDialog from "@/components/forms/UnsavedChangesDialog";
+import ErrorSummary from "@/components/forms/ErrorSummary";
 import { onboardingSchema, STEP_FIELDS, type OnboardingFormValues } from "@/lib/onboardingSchema";
 import ProgressStepper from "./ProgressStepper";
 import ApplicationResumeBanner from "./ApplicationResumeBanner";
@@ -27,6 +28,7 @@ import {
   REFERRAL_QUERY_PARAM,
 } from "@/lib/referralApi";
 import { Illustration } from "@/components/illustrations/Illustration";
+import AddressBookPicker from "@/components/AddressBookPicker";
 
 const STEPS = ["Connect Wallet", "Verify History", "Set Goal", "Documents", "Submit Application"];
 const FIELD_STEPS: Record<keyof OnboardingFormValues, number> = {
@@ -494,6 +496,15 @@ export default function OnboardingWizard() {
                 </div>
               )}
             />
+            <AddressBookPicker
+              owner={publicKey}
+              currentAddress={watchedRecipient ?? ""}
+              disabled={isLoading || isVerified}
+              onSelect={(address) => {
+                setValue("recipientAddress", address, { shouldValidate: true, shouldDirty: true });
+                store.getState().setRecipientAddress(address);
+              }}
+            />
             {errors.recipientAddress && (
               <p id="recipientAddress-error" className="text-red-400 text-xs">
                 {errors.recipientAddress.message}
@@ -793,6 +804,12 @@ export default function OnboardingWizard() {
         Step {step} of {STEPS.length}
         {progressSync.lastSavedAt ? " · Progress saved to your account" : ""}
       </p>
+      <ErrorSummary
+        errors={errors}
+        labels={FIELD_LABELS}
+        announcementKey={errorAnnouncementKey}
+        onFieldSelect={handleErrorFieldSelect}
+      />
       <div>{renderStepContent()}</div>
       <div className="flex justify-between border-t border-slate-800/80 pt-5">
         <button

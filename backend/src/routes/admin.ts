@@ -1,7 +1,45 @@
 // Copyright (c) 2026 RemitMortgage Protocol Contributors
 // SPDX-License-Identifier: MIT
 
+import { AppError } from "../errors/catalog.js";
+import {
+  DEPRECATED_ENDPOINTS,
+  deprecated,
+  getDeprecatedEndpointUsage,
+  resetDeprecatedEndpointUsage,
+} from "../middleware/apiVersioning.js";
+import {
+  enqueueManualVerificationReview,
+  getManualVerificationReviewItem,
+  getVerificationProviderHealthMonitor,
+  listManualVerificationQueue,
+  resetVerificationFallbackState,
+  resolveManualVerificationReview,
+  setVerificationProviderHealthMonitor,
+  VerificationProviderHealthMonitor,
+  verifyIdentityWithManualFallback,
+  type ManualVerificationReviewStatus,
+  type VerificationProviderKind,
+} from "../services/verificationProviderHealth.js";
+
+export {
+  DEPRECATED_ENDPOINTS,
+  deprecated,
+  enqueueManualVerificationReview,
+  getManualVerificationReviewItem,
+  resetDeprecatedEndpointUsage,
+  resetVerificationFallbackState,
+  setVerificationProviderHealthMonitor,
+  VerificationProviderHealthMonitor,
+  verifyIdentityWithManualFallback,
+};
+
 import { Router, Request, Response } from "express";
+import type { LoanReference } from "@prisma/client";
+import { StrKey } from "@stellar/stellar-sdk";
+import { decrypt } from "../utils/crypto.js";
+import { acquisitionReport } from "../services/acquisition.js";
+import { permissions, presets } from "../security/adminPermissions.js";
 import { prisma } from "../services/db.js";
 import { sendWebhook } from "../services/webhook.js";
 import { runEscrowReconciliation } from "../jobs/escrowReconciliation.js";
@@ -1175,4 +1213,60 @@ adminRouter.delete("/calendar/holidays/:country/:date", requireAdmin, async (req
   } catch (error) {
     return sendCalendarError(res, error, "failed_to_remove_holiday");
   }
+});
+
+adminRouter.get("/reports/acquisition", requireAdmin, async (_req, res) => {
+  res.json(await acquisitionReport());
+});
+
+adminRouter.get("/loans/:id/references", requireAdmin, async (req, res) => {
+  const rows: Omit<LoanReference, "loanId">[] = await prisma.loanReference.findMany({
+    where: { loanId: String(req.params.id), loan: { deletedAt: null } },
+    select: { id: true, encryptedContact: true, outcome: true },
+  });
+  res.set("Cache-Control", "no-store").json(rows.map(({ encryptedContact, ...row }) => ({
+    ...row, ...JSON.parse(decrypt(encryptedContact)),
+  })));
+});
+
+adminRouter.patch("/loans/:id/references/:referenceId", requireAdmin, async (req, res) => {
+  const outcome = req.body?.outcome;
+  if (!["verified", "unverified", "unreachable"].includes(outcome)) return res.sendStatus(400);
+  const result = await prisma.loanReference.updateMany({
+    where: { id: String(req.params.referenceId), loanId: String(req.params.id), loan: { deletedAt: null } },
+    data: { outcome },
+  });
+  return result.count ? res.json({ outcome }) : res.sendStatus(404);
+});
+
+// Role management is deliberately absent from the delegable catalog.
+adminRouter.get("/roles", requireAdmin, async (_req, res) => {
+  res.json({ permissions, presets, roles: await prisma.adminRole.findMany() });
+});
+
+adminRouter.post("/roles", requireAdmin, async (req, res) => {
+  const { name, permissions: grants } = req.body ?? {};
+  if (typeof name !== "string" || !/^[a-z][a-z0-9_-]{0,49}$/.test(name) ||
+      Object.hasOwn(presets, name) || !Array.isArray(grants) || !grants.every(p => permissions.includes(p))) {
+    return res.sendStatus(400);
+  }
+  const result = await prisma.adminRole.createMany({
+    data: [{ name, permissions: [...new Set<string>(grants)] }], skipDuplicates: true,
+  });
+  return res.sendStatus(result.count ? 201 : 409);
+});
+
+adminRouter.put("/roles/:wallet", requireAdmin, async (req, res) => {
+  const wallet = String(req.params.wallet);
+  const roleName = req.body?.roleName;
+  if (!StrKey.isValidEd25519PublicKey(wallet) || typeof roleName !== "string" ||
+      wallet.toLowerCase() === process.env.ADMIN_WALLET_ADDRESS?.toLowerCase()) return res.sendStatus(400);
+  if (!await prisma.adminRole.findUnique({ where: { name: roleName } })) return res.sendStatus(404);
+  await prisma.adminAssignment.upsert({ where: { wallet }, create: { wallet, roleName }, update: { roleName } });
+  return res.sendStatus(204);
+});
+
+adminRouter.delete("/roles/:wallet", requireAdmin, async (req, res) => {
+  await prisma.adminAssignment.deleteMany({ where: { wallet: String(req.params.wallet) } });
+  res.sendStatus(204);
 });

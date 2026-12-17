@@ -407,6 +407,8 @@ model LoanReviewStageTimer {
 }
 
 model LoanApplication {
+  acquisitionChannel String?
+  references         LoanReference[]
   id                 String           @id @default(uuid())
   applicantId        String
   applicant          Applicant        @relation(fields: [applicantId], references: [id])
@@ -969,6 +971,7 @@ enum WebhookSubscriptionStatus {
 /// Each subscription carries its own HMAC secret so secrets can be rotated
 /// per subscriber without affecting any other subscription.
 model WebhookSubscription {
+  lastTestAt DateTime?
   id          String                    @id @default(uuid())
   /// Human-readable label for the subscriber (e.g. "Acme Underwriter").
   label       String
@@ -1233,10 +1236,13 @@ model BankHoliday {
   createdAt DateTime @default(now())
 
   @@unique([country, date])
+}
+
 /// Server-side save point for an applicant's in-progress multi-step
 /// application (issue #1110), so it can be resumed on any device. One row per
 /// wallet; `data` holds the wizard's form values and is replaced on each save.
 model ApplicationProgress {
+  acquisitionChannel String?
   id             String   @id @default(uuid())
   stellarAddress String   @unique
   step           Int
@@ -1309,4 +1315,55 @@ model SanctionsScreeningEvent {
 
   @@index([screeningId, createdAt])
   @@index([partyType, partyAddress])
+}
+
+/// A borrower's formal dispute of one line item on one of their statements.
+/// status moves OPEN -> UNDER_REVIEW -> RESOLVED. outcome (UPHELD | REJECTED),
+/// adjustmentAmount and resolutionNote are set when an admin resolves it and
+/// are shown to the borrower who filed it. Kept as strings, not enums, so a
+/// new status never needs a migration.
+model StatementDispute {
+  id                String    @id @default(uuid())
+  loanApplicationId String
+  borrowerAddress   String
+  /// Statement period, YYYY-MM.
+  statementPeriod   String
+  lineItemId        String
+  lineItemLabel     String?
+  reason            String
+  status            String    @default("OPEN")
+  outcome           String?
+  adjustmentAmount  Float     @default(0)
+  resolutionNote    String?
+  reviewedBy        String?
+  reviewStartedAt   DateTime?
+  resolvedBy        String?
+  resolvedAt        DateTime?
+  createdAt         DateTime  @default(now())
+  updatedAt         DateTime  @updatedAt
+
+  @@index([loanApplicationId, statementPeriod])
+  @@index([borrowerAddress])
+  @@index([status, createdAt])
+}
+
+model LoanReference {
+  id String @id @default(uuid())
+  loanId String
+  loan LoanApplication @relation(fields: [loanId], references: [id], onDelete: Cascade)
+  encryptedContact String
+  outcome String @default("pending")
+  @@index([loanId])
+}
+
+model AdminRole {
+  name String @id
+  permissions String[]
+  assignments AdminAssignment[]
+}
+
+model AdminAssignment {
+  wallet String @id
+  roleName String
+  role AdminRole @relation(fields: [roleName], references: [name])
 }

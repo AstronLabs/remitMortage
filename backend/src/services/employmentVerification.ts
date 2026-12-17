@@ -21,6 +21,10 @@ import {
   type EmploymentVerificationMethod,
   type EmploymentVerificationStatus,
 } from "./employmentVerificationStore.js";
+import {
+  executeVerificationWithManualFallback,
+  getVerificationProviderHealthMonitor,
+} from "./verificationProviderHealth.js";
 
 export interface EmploymentVerificationOutcome {
   status: EmploymentVerificationStatus;
@@ -29,6 +33,8 @@ export interface EmploymentVerificationOutcome {
   verifiedMonthlyIncome: number | null;
   verifiedAt: string | null;
   message: string;
+  manualReviewQueued?: boolean;
+  manualReviewQueueId?: string | null;
 }
 
 const NOT_COVERED_MESSAGE =
@@ -45,7 +51,44 @@ export async function verifyEmployment(
 }
 
 /** Verifies one income source for an already-resolved applicant — the single-source flow's body. */
+const OUTAGE_MANUAL_QUEUE_MESSAGE =
+  "Automated employment verification provider is temporarily down. Your verification has been queued for manual review.";
+
 async function verifySource(
+  applicant: { id: string },
+  stellarAddress: string,
+  employerName: string
+): Promise<EmploymentVerificationOutcome> {
+  return executeVerificationWithManualFallback({
+    provider: "employment",
+    applicantAddress: stellarAddress,
+    applicantId: applicant.id,
+    metadata: { employerName },
+    monitor: getVerificationProviderHealthMonitor(),
+    onManualFallback: async (queueItem) => {
+      await createEmploymentVerification({
+        applicantId: applicant.id,
+        method: "MANUAL_DOCUMENT",
+        status: "PENDING_MANUAL_REVIEW",
+        employerName,
+        failureReason: queueItem.reason,
+      });
+      return {
+        status: "PENDING_MANUAL_REVIEW",
+        method: "MANUAL_DOCUMENT",
+        employerName,
+        verifiedMonthlyIncome: null,
+        verifiedAt: null,
+        message: OUTAGE_MANUAL_QUEUE_MESSAGE,
+        manualReviewQueued: true,
+        manualReviewQueueId: queueItem.id,
+      };
+    },
+    runAutomated: async () => verifySourceAutomated(applicant, stellarAddress, employerName),
+  });
+}
+
+async function verifySourceAutomated(
   applicant: { id: string },
   stellarAddress: string,
   employerName: string

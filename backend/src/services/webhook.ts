@@ -42,6 +42,14 @@ import { queueService, WebhookJobData } from "./queueService.js";
 import { loadConfig } from "../config.js";
 import { correlationHeaders } from "../middleware/correlationId.js";
 import { assertValidWebhookPayload } from "./webhookSchemas.js";
+import {
+  computeSubscriptionBackoffMs,
+  resolveSubscriptionRetryPolicy,
+  setSubscriptionRetryConfig,
+  validateSubscriptionRetryConfig,
+  type ResolvedSubscriptionRetryPolicy,
+  type SubscriptionRetryConfigInput,
+} from "./webhookRetryPolicy.js";
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -116,6 +124,10 @@ export interface CreateSubscriptionInput {
   topics?: EventTopic[];
   ownerAddress?: string;
   webhookSchemaVersion?: number;
+  retryCount?: number;
+  backoffMs?: number;
+  backoffIntervalMs?: number;
+  retryConfig?: SubscriptionRetryConfigInput;
 }
 
 export function shapeWebhookPayload(
@@ -306,13 +318,15 @@ export function verifySignature(
 async function attemptPost(
   url: string,
   headers: Record<string, string>,
-  body: string
+  body: string,
+  redirect: "follow" | "error" = "follow"
 ): Promise<{ statusCode: number; responseBody: string; error?: never } | { error: string; statusCode?: number; responseBody?: string }> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
 
   try {
     const res = await fetch(url, {
+      redirect,
       method: "POST",
       // Forward the in-flight request's correlation ID so the subscriber's
       // logs join up with ours. Explicit `headers` still win if a caller
@@ -351,14 +365,31 @@ async function attemptPost(
  */
 export async function createSubscription(
   input: CreateSubscriptionInput
-): Promise<{ subscription: any; plaintextSecret: string }> {
+): Promise<{ subscription: any; plaintextSecret: string; retryPolicy: ResolvedSubscriptionRetryPolicy }> {
+  const requestedRetry: SubscriptionRetryConfigInput | undefined =
+    input.retryConfig ??
+    (input.retryCount !== undefined ||
+    input.backoffMs !== undefined ||
+    input.backoffIntervalMs !== undefined
+      ? {
+          retryCount: input.retryCount,
+          backoffMs: input.backoffMs,
+          backoffIntervalMs: input.backoffIntervalMs,
+        }
+      : undefined);
+
+  // Validate against platform bounds before writing anything to storage.
+  if (requestedRetry) {
+    validateSubscriptionRetryConfig(requestedRetry);
+  }
+
   const plaintextSecret = crypto.randomBytes(32).toString("hex");
   const encryptedSecret = encrypt(plaintextSecret);
 
   const topics =
     input.topics && input.topics.length > 0 ? input.topics : ["all" as const];
 
-  const subscription = await prisma.webhookSubscription.create({
+  const created = await prisma.webhookSubscription.create({
     data: {
       label: input.label,
       url: input.url,
@@ -369,7 +400,15 @@ export async function createSubscription(
     },
   });
 
-  return { subscription, plaintextSecret };
+  const retryPolicy = requestedRetry
+    ? setSubscriptionRetryConfig(created.id, requestedRetry)
+    : resolveSubscriptionRetryPolicy(created.id);
+
+  return {
+    subscription: { ...created, retryPolicy },
+    plaintextSecret,
+    retryPolicy,
+  };
 }
 
 /** List all subscriptions, optionally filtered by owner address. */
@@ -404,12 +443,12 @@ export async function listSubscriptions(ownerAddress?: string): Promise<any[]> {
       autoDisabledAt: true,
     },
   });
-  return rows;
+  return rows.map((row: any) => ({ ...row, retryPolicy: resolveSubscriptionRetryPolicy(row.id) }));
 }
 
 /** Fetch a single subscription by id (without exposing the secret). */
 export async function getSubscription(id: string): Promise<any | null> {
-  return prisma.webhookSubscription.findUnique({
+  const sub = await prisma.webhookSubscription.findUnique({
     where: { id },
     select: {
       id: true,
@@ -433,6 +472,7 @@ export async function getSubscription(id: string): Promise<any | null> {
       autoDisabledAt: true,
     },
   });
+  return sub ? { ...sub, retryPolicy: resolveSubscriptionRetryPolicy(sub.id) } : null;
 }
 
 /**
@@ -661,8 +701,13 @@ async function _dispatchEventAsync(
 
   // Enqueue a BullMQ job per subscription for load-balanced delivery
   const results = await Promise.allSettled(
-    subscriptions.map((sub: any) =>
-      queueService.addWebhookJob({
+    subscriptions.map((sub: any) => {
+      const retryPolicy = resolveSubscriptionRetryPolicy(sub.id, {
+        retryCount: sub.retryCount,
+        backoffMs: sub.backoffMs,
+        backoffIntervalMs: sub.backoffIntervalMs,
+      });
+      return queueService.addWebhookJob({
         subscriptionId: sub.id,
         url: sub.url,
         encryptedSecret: sub.secret,
@@ -670,10 +715,10 @@ async function _dispatchEventAsync(
         data,
         webhookSchemaVersion: sub.webhookSchemaVersion,
       } as WebhookJobData, {
-        attempts: MAX_ATTEMPTS,
-        backoff: { type: "exponential", delay: BASE_BACKOFF_MS },
-      })
-    )
+        attempts: retryPolicy.totalAttempts,
+        backoff: { type: "exponential", delay: retryPolicy.backoffMs },
+      });
+    })
   );
 
   for (let i = 0; i < results.length; i++) {
@@ -692,14 +737,18 @@ async function _dispatchEventAsync(
  * Each attempt is persisted as a WebhookDelivery row.
  */
 async function _deliverToSubscription(
-  subscription: { id: string; url: string; secret: string },
+  subscription: { id: string; url: string; secret: string; retryCount?: number; backoffMs?: number },
   topic: EventTopic,
   data: WebhookPayload["data"]
 ): Promise<void> {
   const plaintextSecret = decrypt(subscription.secret);
   const dispatchedAt = new Date();
+  const retryPolicy = resolveSubscriptionRetryPolicy(subscription.id, {
+    retryCount: subscription.retryCount,
+    backoffMs: subscription.backoffMs,
+  });
 
-  for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
+  for (let attempt = 0; attempt < retryPolicy.totalAttempts; attempt++) {
     const timestamp = String(Date.now());
     const deliveryId = crypto.randomUUID();
 
@@ -731,10 +780,10 @@ async function _deliverToSubscription(
       result.statusCode >= 200 &&
       result.statusCode < 300;
 
-    const isTerminal = success || attempt === MAX_ATTEMPTS - 1;
+    const isTerminal = success || attempt === retryPolicy.totalAttempts - 1;
     const nextRetryAt = isTerminal
       ? null
-      : new Date(Date.now() + backoffMs(attempt));
+      : new Date(Date.now() + computeSubscriptionBackoffMs(retryPolicy, attempt, { jitter: true }));
 
     // Persist the attempt.
     await prisma.webhookDelivery.create({
@@ -803,7 +852,7 @@ async function _deliverToSubscription(
     }
 
     // Wait before the next retry.
-    const delay = backoffMs(attempt);
+    const delay = computeSubscriptionBackoffMs(retryPolicy, attempt, { jitter: true });
     await new Promise<void>((resolve) => setTimeout(resolve, delay));
   }
 }
@@ -945,4 +994,18 @@ export async function sendWebhook(
     status: result.statusCode,
     responsePayload: result.responseBody,
   };
+}
+
+export async function sendTestEvent(sub: { url: string; secret: string }): Promise<boolean> {
+  const timestamp = String(Date.now());
+  const body = JSON.stringify({
+    topic: "webhook.test", synthetic: true, test: true,
+    data: { applicationId: "FAKE-TEST-ONLY", message: "Synthetic test delivery. No real application." },
+  });
+  const result = await attemptPost(sub.url, {
+    "X-Webhook-Topic": "webhook.test",
+    "X-Webhook-Timestamp": timestamp,
+    "X-Webhook-Signature": signPayload(decrypt(sub.secret), timestamp, body),
+  }, body, "error");
+  return !("error" in result) && result.statusCode >= 200 && result.statusCode < 300;
 }
