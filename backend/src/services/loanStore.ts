@@ -1,6 +1,7 @@
 // Copyright (c) 2026 RemitMortgage Protocol Contributors
 // SPDX-License-Identifier: MIT
 
+import type { Prisma } from "@prisma/client";
 import { StrKey } from "@stellar/stellar-sdk";
 import { prisma } from "./db.js";
 import {
@@ -44,6 +45,7 @@ export const GUARANTOR_STATUSES = ["Accepted", "Rejected"] as const;
 export type GuarantorStatus = (typeof GUARANTOR_STATUSES)[number];
 
 export interface LoanApplication {
+  referenceOutcomes?: string[];
   id: string;
   borrowerAddress: string;
   amount: string;
@@ -139,6 +141,7 @@ export interface GuarantorOptions {
 function mapLoanApplication(record: any): LoanApplication {
   const app: LoanApplication = {
     id: record.id,
+    ...(record.references && { referenceOutcomes: record.references.map((r: { outcome: string }) => r.outcome) }),
     borrowerAddress: record.applicant.stellarAddress,
     amount: String(record.principal),
     status: record.status,
@@ -191,7 +194,8 @@ async function findOrCreateApplicant(stellarAddress: string) {
 export async function createApplication(
   borrowerAddress: string,
   amount: string,
-  guarantor?: GuarantorOptions
+  guarantor?: GuarantorOptions,
+  source?: { channel?: string; useProgress: boolean }
 ) {
   StrKey.decodeEd25519PublicKey(borrowerAddress);
 
@@ -202,11 +206,12 @@ export async function createApplication(
   // version that was, so the offer can be traced back to its exact rates.
   const pricing = await priceNewOffer(applicant.creditScore, new Date());
 
-  const record = await prisma.loanApplication.create({
+  const create = (db: Pick<typeof prisma, "loanApplication">, acquisitionChannel?: string) => db.loanApplication.create({
     data: {
       id,
       applicantId: applicant.id,
       principal: Number(amount),
+      acquisitionChannel,
       status: "Pending",
       ...(pricing
         ? { interestRateBps: pricing.interestRateBps, rateSheetVersionId: pricing.rateSheetVersionId }
@@ -221,6 +226,13 @@ export async function createApplication(
     },
     include: { applicant: true },
   });
+
+  const record = source?.useProgress ? await prisma.$transaction(async (tx: Prisma.TransactionClient) => {
+    const where = { stellarAddress: borrowerAddress };
+    const progress = await tx.applicationProgress.findUnique({ where });
+    if (progress) await tx.applicationProgress.delete({ where });
+    return create(tx, progress?.acquisitionChannel ?? source.channel);
+  }) : await create(prisma, source?.channel);
 
   const application = mapLoanApplication(record);
 
@@ -251,7 +263,7 @@ function snapshotOf(app: LoanApplication): LoanSnapshot {
 export async function getApplication(id: string) {
   const record = await prisma.loanApplication.findFirst({
     where: { id, deletedAt: null },
-    include: { applicant: true },
+    include: { applicant: true, references: { select: { outcome: true } } },
   });
 
   return record ? mapLoanApplication(record) : null;

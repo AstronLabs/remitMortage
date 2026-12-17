@@ -31,6 +31,7 @@ import {
   rotateSecret,
   confirmSecretRotation,
   replayDelivery,
+  sendTestEvent,
   verifyWebhookSignature,
   verifySubscriptionSignature,
   type EventTopic,
@@ -856,3 +857,22 @@ webhooksRouter.post(
     });
   }
 );
+
+webhooksRouter.post("/subscriptions/:id/test", authMiddleware, async (req: AuthenticatedRequest, res) => {
+  const ownerAddress = req.user?.walletAddress;
+  if (!ownerAddress) return res.sendStatus(401);
+  const where = { id: String(req.params.id), ownerAddress, status: "active" as const };
+  const sub = await prisma.webhookSubscription.findFirst({
+    where, select: { url: true, secret: true },
+  });
+  if (!sub) return res.sendStatus(404);
+  const now = new Date();
+  // Claim the slot atomically across workers, including failed attempts.
+  const claim = await prisma.webhookSubscription.updateMany({
+    where: { ...where, ...sub, OR: [{ lastTestAt: null }, { lastTestAt: { lte: new Date(+now - 60000) } }] },
+    data: { lastTestAt: now },
+  });
+  if (!claim.count) return res.set("Retry-After", "60").sendStatus(429);
+  const delivered = await sendTestEvent(sub);
+  return res.sendStatus(delivered ? 204 : 502);
+});

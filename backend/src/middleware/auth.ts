@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 import { Request, Response, NextFunction } from "express";
+import { hasGrant, presets } from "../security/adminPermissions.js";
 import jwt from "jsonwebtoken";
 import { verifySessionToken } from "../services/jwtKeyRing.js";
 import { loadConfig } from "../config.js";
@@ -161,14 +162,14 @@ export function optionalAuthMiddleware(
  * Gates admin-only routes (e.g. the audit log query endpoint) behind a static
  * API key, kept separate from the wallet-based JWT flow in {@link authMiddleware}.
  */
-export function requireAdmin(req: AuthenticatedRequest, res: Response, next: NextFunction) {
+export async function requireAdmin(req: AuthenticatedRequest, res: Response, next: NextFunction) {
   const authHeader = req.headers.authorization;
   const { adminApiKey } = loadConfig();
   const bearer = authHeader?.startsWith("Bearer ") ? authHeader.slice(7) : undefined;
 
   // API-key callers remain supported for admin-only endpoints that do not
   // require a wallet identity.
-  if (bearer && bearer === adminApiKey) {
+  if (bearer && bearer === adminApiKey && presets.api_key.includes("*")) {
     req.adminAuth = { via: "api_key" };
     tenantRateLimitMiddleware(req, res, next);
     return;
@@ -191,16 +192,14 @@ export function requireAdmin(req: AuthenticatedRequest, res: Response, next: Nex
     req.user = { ...decoded, deviceFingerprint };
     req.adminAuth = { via: "session", deviceFingerprint };
 
-    const adminWallet = process.env.ADMIN_WALLET_ADDRESS?.toLowerCase();
-    const wallet = decoded.walletAddress?.toLowerCase();
-
-    if (!adminWallet || !wallet || wallet !== adminWallet) {
-      res.status(403).json({ error: "forbidden", message: "Admin access required" });
-      return;
-    }
-
   } catch (err) {
     res.status(401).json({ error: "unauthorized", message: "Invalid or expired token" });
+    return;
+  }
+  const wallet = req.user.walletAddress;
+  const fixed = wallet && wallet.toLowerCase() === process.env.ADMIN_WALLET_ADDRESS?.toLowerCase();
+  if (!(fixed && presets.super_admin.includes("*")) && !await hasGrant(req, wallet)) {
+    res.status(403).json({ error: "forbidden", message: "Admin access required" });
     return;
   }
   tenantRateLimitMiddleware(req, res, next);

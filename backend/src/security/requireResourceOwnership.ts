@@ -3,6 +3,7 @@
 
 import type { Response, NextFunction } from "express";
 import type { AuthenticatedRequest } from "../middleware/auth.js";
+import { hasGrant } from "./adminPermissions.js";
 import { getApplication } from "../services/loanStore.js";
 
 /** Wallet address configured as the operator/admin identity, if any. */
@@ -63,7 +64,7 @@ export async function requireLoanOwnership(
     res.status(404).json({ error: "not_found" });
     return null;
   }
-  if (app.borrowerAddress.toLowerCase() === caller.toLowerCase() || isAdminRequest(req)) {
+  if (app.borrowerAddress.toLowerCase() === caller.toLowerCase() || isAdminRequest(req) || await hasGrant(req, caller)) {
     return app;
   }
   res.status(403).json({
@@ -88,7 +89,7 @@ export async function requireLoanAdmin(
     res.status(404).json({ error: "not_found" });
     return null;
   }
-  if (isAdminRequest(req)) return app;
+  if (isAdminRequest(req) || await hasGrant(req, req.user?.walletAddress ?? "")) return app;
   res.status(403).json({
     error: "forbidden",
     message: "Admin access required for this loan action.",

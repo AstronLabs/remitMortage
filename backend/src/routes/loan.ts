@@ -2,6 +2,9 @@
 // SPDX-License-Identifier: MIT
 
 import { Router, Request, Response } from "express";
+import { hasGrant } from "../security/adminPermissions.js";
+import { channelFrom } from "../services/acquisition.js";
+import { encrypt } from "../utils/crypto.js";
 import { StrKey } from "@stellar/stellar-sdk";
 import logger from "../utils/logger.js";
 import { validatePositiveNumber } from "../middleware/validate.js";
@@ -216,7 +219,11 @@ loanRouter.post("/apply", requireRpcAvailable(), idempotencyMiddleware, validate
     // hash so the raw identifier is never stored or logged.
     const taxIdMatches = taxId ? await findTaxIdMatches(String(taxId), borrowerAddress) : [];
 
-    const app = await createApplication(borrowerAddress, String(amount));
+    const channel = channelFrom(req.body, req.query);
+    if (channel === null) return res.status(400).json({ error: "invalid_channel" });
+    const app = await createApplication(borrowerAddress, String(amount), undefined, {
+      channel, useProgress: (req as AuthenticatedRequest).user?.walletAddress === borrowerAddress,
+    });
     if (taxId) {
       await recordApplicantTaxIdHash(borrowerAddress, String(taxId));
     }
@@ -335,7 +342,9 @@ loanRouter.put("/progress", async (req, res) => {
   if (!wallet) return;
   try {
     const input = parseProgressInput(req.body);
-    const saved = await saveApplicationProgress(wallet, input);
+    const channel = channelFrom(req.body, req.query);
+    if (channel === null) return res.status(400).json({ error: "invalid_channel" });
+    const saved = await saveApplicationProgress(wallet, input, channel);
     return res.json(saved);
   } catch (err) {
     if (err instanceof InvalidProgressError) {
@@ -364,7 +373,7 @@ loanRouter.delete("/progress", async (req, res) => {
 // reported separately and never counted in the active queue.
 // ---------------------------------------------------------------------------
 loanRouter.get("/queue-metrics", async (req, res) => {
-  if (!isAdminRequest(req as AuthenticatedRequest)) {
+  if (!isAdminRequest(req as AuthenticatedRequest) && !await hasGrant(req, (req as AuthenticatedRequest).user?.walletAddress ?? "")) {
     return res.status(403).json({ error: "forbidden", message: "Admin access required" });
   }
   try {
@@ -382,7 +391,7 @@ loanRouter.get("/queue-metrics", async (req, res) => {
 // it spans all applicants, unlike the borrower-scoped list below.
 // ---------------------------------------------------------------------------
 loanRouter.get("/", async (req, res) => {
-  if (!isAdminRequest(req as AuthenticatedRequest)) {
+  if (!isAdminRequest(req as AuthenticatedRequest) && !await hasGrant(req, (req as AuthenticatedRequest).user?.walletAddress ?? "")) {
     return res.status(403).json({ error: "forbidden", message: "Admin access required" });
   }
   const options = listPageOptions(req, res);
@@ -998,4 +1007,20 @@ loanRouter.post("/:id/comments", async (req, res) => {
     logger.error("Create comment error", { err });
     return res.status(500).json({ error: "failed_to_create_comment" });
   }
+});
+
+loanRouter.post("/:id/references", async (req: AuthenticatedRequest, res) => {
+  const loanId = String(req.params.id);
+  const app = await getApplication(loanId);
+  if (!app || app.borrowerAddress !== req.user?.walletAddress) return res.sendStatus(404);
+  if (app.status !== "Pending") return res.sendStatus(409);
+  const { name, contact } = req.body ?? {};
+  if (![name, contact].every(v => typeof v === "string" && v.trim() && v.length <= 256)) {
+    return res.status(400).json({ error: "invalid_reference" });
+  }
+  const reference = await prisma.loanReference.create({
+    data: { loanId, encryptedContact: encrypt(JSON.stringify({ name, contact })) },
+    select: { id: true, outcome: true },
+  });
+  return res.status(201).json(reference);
 });
