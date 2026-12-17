@@ -52,6 +52,9 @@ mod test_first_payment_grace_period;
 mod test_fallback_price_oracle;
 
 #[cfg(test)]
+mod test_pool_retirement;
+
+#[cfg(test)]
 mod test_daily_repayment_cap;
 
 #[cfg(test)]
@@ -1512,6 +1515,27 @@ impl LendingPoolContract {
         }
     }
 
+    /// Rejects new deposits and new loan originations once the pool has
+    /// entered retirement (see `retire_pool`). Reuses `ContractPaused` —
+    /// `PoolError` is at Soroban's 50-variant ceiling, so retirement is
+    /// distinguished from an actual pause only by calling `is_pool_retired`.
+    /// Unlike a pause, retirement never blocks repayments, withdrawals, or
+    /// yield claims — those functions do not call this check.
+    fn check_not_retired(env: &Env) -> Result<(), PoolError> {
+        if Self::is_pool_retired_internal(env) {
+            Err(PoolError::ContractPaused)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn is_pool_retired_internal(env: &Env) -> bool {
+        env.storage()
+            .instance()
+            .get(&PoolExtKey::PoolRetired)
+            .unwrap_or(false)
+    }
+
     /// Rejects the call when the global pause or the pause flag for `group`
     /// is set. The global pause always wins, whatever the granular flags say.
     fn check_function_not_paused(env: &Env, group: PauseGroup) -> Result<(), PoolError> {
@@ -2708,6 +2732,7 @@ impl LendingPoolContract {
         first_loss_cap_bps: Option<u32>,
     ) -> Result<(), PoolError> {
         Self::check_function_not_paused(&env, PauseGroup::Deposits)?;
+        Self::check_not_retired(&env)?;
         Self::check_whitelist(&env, &investor)?;
         investor.require_auth();
         Self::non_reentrant(&env, || {
@@ -3384,6 +3409,7 @@ impl LendingPoolContract {
         escrow_origin: Option<Address>,
         term_months: u32,
     ) -> Result<(), PoolError> {
+        Self::check_not_retired(env)?;
         Self::validate_positive_amount(principal)?;
         if term_months == 0 {
             return Err(PoolError::InvalidAmount);
@@ -7840,6 +7866,39 @@ impl LendingPoolContract {
         emit_event(&env, 1, (Symbol::new(&env, "pool_unpaused"),),
             (config.admin, env.ledger().sequence()),);
         Ok(())
+    }
+
+    /// Put the pool into orderly retirement. Admin-only, and a one-way
+    /// transition — there is no `unretire`, matching its intended use as a
+    /// deliberate wind-down rather than a temporary measure like `pause`.
+    ///
+    /// Once retired, `deposit`/`deposit_with_cap` and every `request_loan*`
+    /// entry point are rejected (via `check_not_retired`, called from their
+    /// shared implementations so none can be bypassed). Repayments,
+    /// withdrawals and yield claims on existing positions are untouched —
+    /// those functions never call `check_not_retired` — so investors and
+    /// borrowers can keep winding their own positions down normally.
+    ///
+    /// Idempotent: calling this again once already retired is a no-op and
+    /// does not re-emit the event.
+    pub fn retire_pool(env: Env) -> Result<(), PoolError> {
+        let config = Self::read_config(&env)?;
+        Self::authorize_admin_action(&env, &config.admin, "retire_pool");
+        if Self::is_pool_retired_internal(&env) {
+            return Ok(());
+        }
+        env.storage().instance().set(&PoolExtKey::PoolRetired, &true);
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+        emit_event(&env, 1, (Symbol::new(&env, "pool_retired"),),
+            (config.admin, env.ledger().sequence()),);
+        Ok(())
+    }
+
+    /// Returns whether the pool has entered retirement (see `retire_pool`).
+    pub fn is_pool_retired(env: Env) -> bool {
+        Self::is_pool_retired_internal(&env)
     }
 
     /// Pause or unpause a single function group. Admin-only.
