@@ -14,7 +14,7 @@ import { prisma } from "./db.js";
 import { encrypt, decrypt } from "../utils/crypto.js";
 
 export type EmploymentVerificationMethod = "AUTOMATED_PAYROLL" | "MANUAL_DOCUMENT";
-export type EmploymentVerificationStatus = "VERIFIED" | "NOT_COVERED" | "FAILED";
+export type EmploymentVerificationStatus = "VERIFIED" | "NOT_COVERED" | "FAILED" | "PENDING_MANUAL_REVIEW";
 
 export interface CreateEmploymentVerificationInput {
   applicantId: string;

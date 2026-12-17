@@ -1,6 +1,39 @@
 // Copyright (c) 2026 RemitMortgage Protocol Contributors
 // SPDX-License-Identifier: MIT
 
+import { AppError } from "../errors/catalog.js";
+import {
+  DEPRECATED_ENDPOINTS,
+  deprecated,
+  getDeprecatedEndpointUsage,
+  resetDeprecatedEndpointUsage,
+} from "../middleware/apiVersioning.js";
+import {
+  enqueueManualVerificationReview,
+  getManualVerificationReviewItem,
+  getVerificationProviderHealthMonitor,
+  listManualVerificationQueue,
+  resetVerificationFallbackState,
+  resolveManualVerificationReview,
+  setVerificationProviderHealthMonitor,
+  VerificationProviderHealthMonitor,
+  verifyIdentityWithManualFallback,
+  type ManualVerificationReviewStatus,
+  type VerificationProviderKind,
+} from "../services/verificationProviderHealth.js";
+
+export {
+  DEPRECATED_ENDPOINTS,
+  deprecated,
+  enqueueManualVerificationReview,
+  getManualVerificationReviewItem,
+  resetDeprecatedEndpointUsage,
+  resetVerificationFallbackState,
+  setVerificationProviderHealthMonitor,
+  VerificationProviderHealthMonitor,
+  verifyIdentityWithManualFallback,
+};
+
 import { Router, Request, Response } from "express";
 import { prisma } from "../services/db.js";
 import { sendWebhook } from "../services/webhook.js";
@@ -1176,3 +1209,60 @@ adminRouter.delete("/calendar/holidays/:country/:date", requireAdmin, async (req
     return sendCalendarError(res, error, "failed_to_remove_holiday");
   }
 });
+
+// ── Deprecated API usage & manual verification fallback queue (#1195, #1196) ──
+
+adminRouter.get(
+  "/api-versions/deprecated-usage",
+  requireAdmin,
+  (_req: AuthenticatedRequest, res: Response) => {
+    return res.json({ endpoints: getDeprecatedEndpointUsage() });
+  }
+);
+
+adminRouter.get(
+  "/verification/manual-queue",
+  requireAdmin,
+  (req: AuthenticatedRequest, res: Response) => {
+    const provider =
+      req.query.provider === "identity" || req.query.provider === "employment"
+        ? (req.query.provider as VerificationProviderKind)
+        : undefined;
+    const status =
+      req.query.status === "PENDING_MANUAL_REVIEW" ||
+      req.query.status === "APPROVED" ||
+      req.query.status === "REJECTED"
+        ? (req.query.status as ManualVerificationReviewStatus)
+        : undefined;
+    const applicantAddress =
+      typeof req.query.applicantAddress === "string" ? req.query.applicantAddress : undefined;
+
+    return res.json({
+      providerHealth: getVerificationProviderHealthMonitor().getAllHealth(),
+      items: listManualVerificationQueue({ provider, status, applicantAddress }),
+    });
+  }
+);
+
+adminRouter.post(
+  "/verification/manual-queue/:id/decision",
+  requireAdmin,
+  (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const id = String(req.params.id);
+      const item = resolveManualVerificationReview({
+        id,
+        decision: req.body?.decision,
+        reviewedBy: req.user?.walletAddress ?? "admin-api-key",
+        notes: typeof req.body?.notes === "string" ? req.body.notes : undefined,
+      });
+      return res.json({ item });
+    } catch (err) {
+      if (err instanceof AppError) {
+        return res.status(err.statusCode).json({ error: err.code.toLowerCase(), code: err.code, message: err.message });
+      }
+      logger.error("Resolve manual verification review error", { err });
+      return res.status(500).json({ error: "failed_to_resolve_manual_verification" });
+    }
+  }
+);
