@@ -607,6 +607,11 @@ model LoanServicingTransfer {
   completedAt         DateTime?
   createdAt           DateTime                @default(now())
 
+  /// Snapshot of LoanApplication.missedPayments at the moment this transfer
+  /// was initiated (issue #1099) — the dividing line a servicer scorecard
+  /// uses to separate pre- and post-transfer delinquency on this loan.
+  missedPaymentsAtTransfer Int?
+
   @@index([loanApplicationId, createdAt])
   // Backs the job that applies due transfers: WHERE status = 'SCHEDULED' AND effectiveDate <= now()
   @@index([status, effectiveDate])

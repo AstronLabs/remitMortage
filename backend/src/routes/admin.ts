@@ -60,6 +60,7 @@ import {
   getServicingHistory,
   ServicingTransferError,
 } from "../services/loanServicing.js";
+import { getLoanServicerScorecard, getServicerPerformanceSummary } from "../services/servicerScorecard.js";
 import { listAutoRejectionRules, createAutoRejectionRule, updateAutoRejectionRule } from "../services/autoRejectionRuleStore.js";
 import {
   getWebhookLatencyReport,
@@ -702,6 +703,31 @@ adminRouter.get("/loans/:id/servicing-history", requireAdmin, async (req: Authen
   } catch (error) {
     logger.error("Loan servicing history error", { error });
     return res.status(500).json({ error: "failed_to_load_servicing_history" });
+  }
+});
+
+adminRouter.get("/loans/:id/servicer-scorecard", requireAdmin, async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const scorecard = await getLoanServicerScorecard(String(req.params.id));
+    if (!scorecard) {
+      return res.status(404).json({ error: "not_found", message: "No completed servicing transfer for this loan" });
+    }
+    return res.json(scorecard);
+  } catch (error) {
+    logger.error("Loan servicer scorecard error", { error });
+    return res.status(500).json({ error: "failed_to_load_servicer_scorecard" });
+  }
+});
+
+// Aggregated across every loan transferred to this servicer — counts only,
+// never a loan id or borrower address (issue #1099).
+adminRouter.get("/servicers/:servicer/scorecard", requireAdmin, async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const summary = await getServicerPerformanceSummary(String(req.params.servicer));
+    return res.json(summary);
+  } catch (error) {
+    logger.error("Servicer performance summary error", { error });
+    return res.status(500).json({ error: "failed_to_load_servicer_summary" });
   }
 });
 
