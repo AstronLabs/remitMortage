@@ -69,6 +69,9 @@ mod test_max_ltv;
 mod test_tranche_share_cap;
 
 #[cfg(test)]
+mod test_tranche_migration;
+
+#[cfg(test)]
 mod test_rate_adjustment_caps;
 
 #[cfg(test)]
@@ -7582,6 +7585,101 @@ impl LendingPoolContract {
     /// and total losses absorbed by the tranche.
     pub fn get_tranche_info(env: Env, tranche: Tranche) -> TrancheInfo {
         Self::read_tranche_info(&env, &tranche)
+    }
+
+    /// The tranche a loan is currently tagged under. Absent means
+    /// `Tranche::Junior` — see `PoolExtKey::LoanTranche`.
+    fn read_loan_tranche(env: &Env, loan_id: &BytesN<32>) -> Tranche {
+        env.storage()
+            .persistent()
+            .get(&PoolExtKey::LoanTranche(loan_id.clone()))
+            .unwrap_or(Tranche::Junior)
+    }
+
+    fn set_loan_tranche(env: &Env, loan_id: &BytesN<32>, tranche: &Tranche) {
+        env.storage()
+            .persistent()
+            .set(&PoolExtKey::LoanTranche(loan_id.clone()), tranche);
+    }
+
+    fn read_tranche_loan_exposure(env: &Env, tranche: &Tranche) -> i128 {
+        env.storage()
+            .instance()
+            .get(&PoolExtKey::TrancheLoanExposure(tranche.clone()))
+            .unwrap_or(0)
+    }
+
+    fn set_tranche_loan_exposure(env: &Env, tranche: &Tranche, exposure: i128) {
+        env.storage()
+            .instance()
+            .set(&PoolExtKey::TrancheLoanExposure(tranche.clone()), &exposure);
+    }
+
+    /// Returns the tranche `loan_id` is currently tagged under.
+    pub fn get_loan_tranche(env: Env, loan_id: BytesN<32>) -> Tranche {
+        Self::read_loan_tranche(&env, &loan_id)
+    }
+
+    /// Move an active loan from the tranche it's currently tagged under to
+    /// `destination`. Admin-only.
+    ///
+    /// The loan record itself — balance, accrued interest, repayment
+    /// history — is never touched, so it survives the move unchanged by
+    /// construction: only the tag and the two tranches' exposure totals
+    /// change. Rejected if the destination tranche's deposited capital
+    /// could not cover its loan exposure with this loan added
+    /// (`TrancheCapExceeded`), or if the loan isn't active.
+    pub fn migrate_loan_tranche(
+        env: Env,
+        loan_id: BytesN<32>,
+        destination: Tranche,
+    ) -> Result<(), PoolError> {
+        let config = Self::read_config(&env)?;
+        Self::authorize_admin_action(&env, &config.admin, "migrate_loan_tranche");
+
+        let loan = Self::read_loan(&env, &loan_id)?;
+        if loan.status != LoanStatus::Approved {
+            return Err(PoolError::InvalidLoanState);
+        }
+
+        let source = Self::read_loan_tranche(&env, &loan_id);
+        if source == destination {
+            return Ok(());
+        }
+
+        let destination_info = Self::read_tranche_info(&env, &destination);
+        let destination_exposure = Self::read_tranche_loan_exposure(&env, &destination);
+        let new_destination_exposure = destination_exposure.saturating_add(loan.outstanding_debt);
+        if new_destination_exposure > destination_info.total_deposited {
+            return Err(PoolError::TrancheCapExceeded);
+        }
+
+        let source_exposure = Self::read_tranche_loan_exposure(&env, &source);
+        Self::set_tranche_loan_exposure(
+            &env,
+            &source,
+            source_exposure.saturating_sub(loan.outstanding_debt),
+        );
+        Self::set_tranche_loan_exposure(&env, &destination, new_destination_exposure);
+        Self::set_loan_tranche(&env, &loan_id, &destination);
+
+        let loan_seq = Self::next_loan_seq(&env, &loan_id);
+        let source_symbol = match source {
+            Tranche::Senior => symbol_short!("senior"),
+            Tranche::Junior => symbol_short!("junior"),
+        };
+        let destination_symbol = match destination {
+            Tranche::Senior => symbol_short!("senior"),
+            Tranche::Junior => symbol_short!("junior"),
+        };
+        emit_event(
+            &env,
+            1,
+            (Symbol::new(&env, "tranche_migrated"), loan_id.clone()),
+            (source_symbol, destination_symbol, loan_seq),
+        );
+
+        Ok(())
     }
 
     /// Returns the total senior liquidity in the pool.

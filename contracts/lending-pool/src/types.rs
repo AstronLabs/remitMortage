@@ -843,6 +843,15 @@ pub enum PoolExtKey {
     /// verification-registry dependency. Absent means no compatibility
     /// check is enforced.
     VerificationRegistryVersionRange,
+    /// The investor tranche a loan is tagged under for reporting and
+    /// migration purposes (see `migrate_loan_tranche`). Absent means
+    /// `Tranche::Junior` — today's implicit default, since the loss
+    /// waterfall already drains Junior capital before Senior's.
+    LoanTranche(BytesN<32>),
+    /// Sum of `outstanding_debt` across every loan currently tagged to this
+    /// tranche. Checked against the tranche's own deposited capital before
+    /// `migrate_loan_tranche` lets a loan move in. Absent means `0`.
+    TrancheLoanExposure(Tranche),
 }
 
 /// Borrower risk tier, derived from the anchored verification score. Lower
