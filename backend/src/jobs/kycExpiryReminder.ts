@@ -3,9 +3,8 @@
 
 import { prisma } from "../services/db.js";
 import { getBrandedHtml, sendEmail } from "../services/email.js";
+import { loadConfig } from "../config.js";
 import logger from "../utils/logger.js";
-
-const THRESHOLDS_DAYS = [30, 7] as const;
 
 function buildReminderHtml(
   daysRemaining: number,
@@ -54,6 +53,9 @@ export async function runKycExpiryReminderJob(): Promise<{
 }> {
   logger.info("[kyc-expiry] Starting KYC expiry reminder sweep");
 
+  const config = loadConfig();
+  const farDays = config.kycExpiryReminderFarDays;
+  const nearDays = config.kycExpiryReminderNearDays;
   const now = new Date();
   let reminded = 0;
   let flaggedExpired = 0;
@@ -74,7 +76,7 @@ export async function runKycExpiryReminderJob(): Promise<{
 
   // ── 2. Send 30-day reminders ─────────────────────────────────────────────
   const in30days = new Date(now);
-  in30days.setDate(in30days.getDate() + 30);
+  in30days.setDate(in30days.getDate() + farDays);
 
   const due30 = await prisma.kycDocument.findMany({
     where: {
@@ -116,7 +118,7 @@ export async function runKycExpiryReminderJob(): Promise<{
 
   // ── 3. Send 7-day reminders ──────────────────────────────────────────────
   const in7days = new Date(now);
-  in7days.setDate(in7days.getDate() + 7);
+  in7days.setDate(in7days.getDate() + nearDays);
 
   const due7 = await prisma.kycDocument.findMany({
     where: {

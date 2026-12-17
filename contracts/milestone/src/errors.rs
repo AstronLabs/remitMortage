@@ -71,4 +71,8 @@ pub enum MilestoneError {
     InvalidBonusConfig = 31,
     /// A milestone deadline must be a future ledger sequence.
     InvalidDeadline = 32,
+    /// A milestone order must list the same milestones of one loan, once each.
+    InvalidMilestoneOrder = 33,
+    /// A milestone that has been reached cannot be moved in the order.
+    MilestoneOrderLocked = 34,
 }

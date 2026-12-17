@@ -11,6 +11,7 @@
 #![allow(unused_imports, unused_variables)]
 
 use crate::storage_key_check::{assert_storage_keys, key_cases};
+use crate::funding_source::FundingSourceKey;
 use crate::types::DataKey;
 use soroban_sdk::{testutils::Address as _, Address, BytesN, Env, Symbol};
 
@@ -22,7 +23,7 @@ fn test_storage_keys_do_not_collide() {
     let sym = Symbol::new(&env, "sample");
     let id = BytesN::from_array(&env, &[7u8; 32]);
 
-    let cases = key_cases!(&env, DataKey;
+    let mut cases = key_cases!(&env, DataKey;
         Config,
         Borrower(a.clone(), sym.clone()),
         TotalPooled,
@@ -56,6 +57,17 @@ fn test_storage_keys_do_not_collide() {
         PendingReleaseTime(a.clone(), sym.clone()),
         ReleaseScheduleLimits,
     );
+    cases.extend(key_cases!(&env, FundingSourceKey;
+        TaggedDepositCount(a.clone(), sym.clone()),
+        DepositSource(a.clone(), sym.clone(), 7u32),
+    ));
 
-    assert_storage_keys("escrow", &[("DataKey", include_str!("types.rs"))], &cases);
+    assert_storage_keys(
+        "escrow",
+        &[
+            ("DataKey", include_str!("types.rs")),
+            ("FundingSourceKey", include_str!("funding_source.rs")),
+        ],
+        &cases,
+    );
 }

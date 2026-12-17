@@ -1699,3 +1699,75 @@ fn test_config_change_does_not_move_open_dispute_deadline() {
         .set_arbitration_config(&h.admin, &arbitrators, &1, &(ARBITRATION_WINDOW * 10));
     assert_eq!(h.milestone.get_dispute(&pid).deadline_ledger, deadline);
 }
+
+// ── Milestone reordering (#1085) ────────────────────────────────────────
+
+fn propose_n(h: &Harness, n: u8) -> Vec<BytesN<32>> {
+    let mut ids = Vec::new(&h.env);
+    for i in 0..n {
+        let pid = BytesN::from_array(&h.env, &[10 + i; 32]);
+        h.milestone.propose_milestone(
+            &h.contractor,
+            &pid,
+            &loan_id(&h.env),
+            &1_000i128,
+            &evidence(&h.env),
+            &cidv0(&h.env),
+        );
+        ids.push_back(pid);
+    }
+    ids
+}
+
+#[test]
+fn test_reorder_only_unreached_milestones() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let h = setup(&env, 1, 1, 5_000, 10_000);
+    let ids = propose_n(&h, 3);
+    let (a, b, c) = (ids.get(0).unwrap(), ids.get(1).unwrap(), ids.get(2).unwrap());
+    h.milestone.set_milestone_order(&loan_id(&env), &ids);
+
+    // Reach the first milestone.
+    h.milestone.approve_milestone(&h.approvers.get(0).unwrap(), &a);
+
+    let swapped = soroban_sdk::vec![&env, a.clone(), c.clone(), b.clone()];
+    h.milestone.set_milestone_order(&loan_id(&env), &swapped);
+    assert_eq!(h.milestone.get_milestone_order(&loan_id(&env)), swapped);
+}
+
+#[test]
+fn test_reorder_reached_milestone_rejected() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let h = setup(&env, 1, 1, 5_000, 10_000);
+    let ids = propose_n(&h, 3);
+    let (a, b, c) = (ids.get(0).unwrap(), ids.get(1).unwrap(), ids.get(2).unwrap());
+    h.milestone.set_milestone_order(&loan_id(&env), &ids);
+    h.milestone.approve_milestone(&h.approvers.get(0).unwrap(), &a);
+
+    let moved = soroban_sdk::vec![&env, b.clone(), a.clone(), c.clone()];
+    let result = h.milestone.try_set_milestone_order(&loan_id(&env), &moved);
+    assert_eq!(result, Err(Ok(MilestoneError::MilestoneOrderLocked)));
+    assert_eq!(h.milestone.get_milestone_order(&loan_id(&env)), ids);
+}
+
+#[test]
+fn test_reorder_keeps_records_and_balances() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let h = setup(&env, 1, 1, 5_000, 10_000);
+    let ids = propose_n(&h, 2);
+    let (a, b) = (ids.get(0).unwrap(), ids.get(1).unwrap());
+    h.milestone.set_milestone_order(&loan_id(&env), &ids);
+
+    let token = token::Client::new(&env, &h.token);
+    let pool_before = token.balance(&h.pool_id);
+    let record_before = h.milestone.get_milestone(&b);
+
+    h.milestone
+        .set_milestone_order(&loan_id(&env), &soroban_sdk::vec![&env, b.clone(), a.clone()]);
+
+    assert_eq!(token.balance(&h.pool_id), pool_before);
+    assert_eq!(h.milestone.get_milestone(&b), record_before);
+}

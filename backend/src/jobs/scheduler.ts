@@ -16,6 +16,7 @@ import { runSlowQueryDigestJob } from "./slowQueryDigest.js";
 import { runSessionTokenPurgeJob } from "./sessionTokenPurge.js";
 import { runOrphanedRecordCleanupJob } from "./orphanedRecordCleanup.js";
 import { runScoreLineageCleanupJob } from "./scoreLineageCleanup.js";
+import { runDataRetentionPurgeJob } from "./dataRetentionPurge.js";
 import { startAnalyticsRefreshScheduler, stopAnalyticsRefreshScheduler } from "./analyticsRefresh.js";
 import { runSuspiciousActivityScan } from "../services/suspiciousActivity.js";
 import { runRateLimitAuditJob } from "./rateLimitAudit.js";
@@ -46,6 +47,7 @@ let slowQueryDigestTask: ReturnType<typeof cron.schedule> | null = null;
 let sessionTokenPurgeTask: ReturnType<typeof cron.schedule> | null = null;
 let orphanedRecordCleanupTask: ReturnType<typeof cron.schedule> | null = null;
 let scoreLineageCleanupTask: ReturnType<typeof cron.schedule> | null = null;
+let dataRetentionPurgeTask: ReturnType<typeof cron.schedule> | null = null;
 let staleDraftCleanupTask: ReturnType<typeof cron.schedule> | null = null;
 let suspiciousActivityTask: ReturnType<typeof cron.schedule> | null = null;
 let rateLimitAuditTask: ReturnType<typeof cron.schedule> | null = null;
@@ -116,6 +118,16 @@ export function startScheduler() {
       await runScoreLineageCleanupJob();
     } catch (error) {
       logger.error("[Scheduler] Score lineage cleanup job failed", { error });
+    }
+  }), { timezone: "UTC" });
+
+  // Daily at 03:00 UTC: unified per-table data retention purge (issue #1093)
+  const dataRetentionPurgeSchedule = process.env.DATA_RETENTION_PURGE_CRON_SCHEDULE || "0 3 * * *";
+  dataRetentionPurgeTask = cron.schedule(dataRetentionPurgeSchedule, scheduledJob("data-retention-purge", async () => {
+    try {
+      await runDataRetentionPurgeJob();
+    } catch (error) {
+      logger.error("[Scheduler] Data retention purge job failed", { error });
     }
   }), { timezone: "UTC" });
 
@@ -330,6 +342,10 @@ export function stopScheduler() {
   if (scoreLineageCleanupTask) {
     scoreLineageCleanupTask.stop();
     scoreLineageCleanupTask = null;
+  }
+  if (dataRetentionPurgeTask) {
+    dataRetentionPurgeTask.stop();
+    dataRetentionPurgeTask = null;
   }
   if (kycExpiryTask) {
     kycExpiryTask.stop();

@@ -79,7 +79,14 @@ export async function runWebhookAutoDisableSweep(): Promise<{ disabledIds: strin
       consecutiveFailedDispatches: { gte: config.webhookAutoDisableFailureThreshold },
       failingSinceAt: { not: null, lte: cutoff },
     },
-    select: { id: true, label: true, url: true, consecutiveFailedDispatches: true, failingSinceAt: true },
+    select: {
+      id: true,
+      label: true,
+      url: true,
+      ownerAddress: true,
+      consecutiveFailedDispatches: true,
+      failingSinceAt: true,
+    },
   });
 
   const disabledIds: string[] = [];
@@ -99,6 +106,23 @@ export async function runWebhookAutoDisableSweep(): Promise<{ disabledIds: strin
       consecutiveFailedDispatches: sub.consecutiveFailedDispatches,
       failingSinceAt: sub.failingSinceAt,
     });
+
+    // Tell the subscription's owner too, so they know to fix and re-enable it.
+    if (sub.ownerAddress) {
+      try {
+        await queueNotification(
+          sub.ownerAddress,
+          "PUSH",
+          `Your webhook "${sub.label}" was paused after ${sub.consecutiveFailedDispatches} ` +
+            `consecutive failed deliveries. Fix the endpoint, then re-enable it to reset the count.`
+        );
+      } catch (err) {
+        logger.error("[webhook-auto-disable] failed to notify owner", {
+          subscriptionId: sub.id,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
 
     if (config.webhookAutoDisableNotifyEmail) {
       try {
