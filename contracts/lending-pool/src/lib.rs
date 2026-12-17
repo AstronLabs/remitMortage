@@ -17,7 +17,12 @@ mod amount_validation;
 mod errors;
 mod events;
 mod cooling_off;
+mod early_exit_fee;
+mod hardship_extension;
 mod liquidity_reserve;
+mod pause_reason;
+mod referral;
+mod servicing_transfer;
 mod types;
 
 #[cfg(test)]
@@ -157,8 +162,26 @@ mod test_liquidity_reserve;
 #[cfg(test)]
 mod test_cooling_off;
 
-pub use crate::errors::{BatchRepayError, LoanAssumptionError, PoolError, RateAdjustmentError};
-use crate::events::emit_event;
+#[cfg(test)]
+mod test_hardship_extension;
+
+#[cfg(test)]
+mod test_pause_reason;
+
+#[cfg(test)]
+mod test_referral;
+
+#[cfg(test)]
+mod test_servicing_transfer;
+
+#[cfg(test)]
+mod test_early_exit_fee;
+
+pub use crate::errors::{
+    BatchRepayError, BatchYieldPayoutError, LoanAssumptionError, PoolError, RateAdjustmentError,
+    WithdrawalQueueError,
+};
+use crate::events::{emit_event, emit_event_with_legacy};
 pub use crate::types::{
     AdminActionInfo, BatchDisburseItem, BatchRepayItem, BorrowRateCurve, CreditLine,
     DailyRepaymentWindow, DataKey, DepositGraceLot, EarlyRepaymentFeeSchedule, FeatureKey,
@@ -169,7 +192,7 @@ pub use crate::types::{
     PendingHaircutChange, PendingRateCurveChange,
     PendingUpgradeRecord, PendingWindDown, PoolConfig, PoolExtKey, PoolHealth, ProofOfReserves,
     QueuedWithdrawal, RepaymentAssetRecord, RepaymentSchedule, RestructureProposal, RiskTier,
-    ScheduleView, Tranche, TrancheInfo, VersionRange, WindDownStatus, YieldMode,
+    ScheduleView, Tranche, TrancheInfo, VersionRange, WindDownStatus, YieldMode, YieldPayout,
 };
 use soroban_sdk::xdr::ToXdr;
 use soroban_sdk::{
@@ -258,7 +281,7 @@ const DEFAULT_OVERDUE_LEDGERS: u32 = 3 * LEDGERS_PER_MONTH; // ~90 days past due
 /// Basis points scale (10000 = 100%).
 const BPS_SCALE: u32 = 10_000;
 
-fn round_up_div(numerator: i128, denominator: i128) -> i128 {
+pub(crate) fn round_up_div(numerator: i128, denominator: i128) -> i128 {
     let quotient = numerator / denominator;
     if numerator % denominator > 0 {
         quotient.saturating_add(1)
@@ -381,6 +404,16 @@ impl LendingPoolContract {
         info.last_action_type = Some(soroban_sdk::String::from_str(env, action_type));
         info.last_action_timestamp = env.ledger().timestamp();
         env.storage().instance().set(&key, &info);
+    }
+
+    fn validate_positive_amount(amount: i128) -> Result<(), PoolError> {
+        amount_validation::validate_positive(amount).map_err(|_| PoolError::InvalidAmount)
+    }
+
+    fn validate_deposit_amount(amount: i128, minimum: i128) -> Result<(), PoolError> {
+        Self::validate_positive_amount(amount)?;
+        amount_validation::validate_minimum(amount, minimum)
+            .map_err(|_| PoolError::DepositBelowMinimum)
     }
 
     fn read_config(env: &Env) -> Result<PoolConfig, PoolError> {
@@ -1747,14 +1780,14 @@ impl LendingPoolContract {
     fn read_utilization_pause_threshold(env: &Env) -> u32 {
         env.storage()
             .instance()
-            .get(&FeatureKey::UtilizationPauseThresholdBps)
+            .get(&PoolExtKey::UtilizationPauseThresholdBps)
             .unwrap_or(0)
     }
 
     fn read_utilization_auto_paused(env: &Env) -> bool {
         env.storage()
             .instance()
-            .get(&FeatureKey::UtilizationAutoPaused)
+            .get(&PoolExtKey::UtilizationAutoPaused)
             .unwrap_or(false)
     }
 
@@ -1771,7 +1804,7 @@ impl LendingPoolContract {
             if was_paused {
                 env.storage()
                     .instance()
-                    .set(&FeatureKey::UtilizationAutoPaused, &false);
+                    .set(&PoolExtKey::UtilizationAutoPaused, &false);
                 emit_event(env, 1, (Symbol::new(env, "util_pause_clr"),), (0u32, 0u32));
             }
             return;
@@ -1781,13 +1814,13 @@ impl LendingPoolContract {
             if !was_paused {
                 env.storage()
                     .instance()
-                    .set(&FeatureKey::UtilizationAutoPaused, &true);
+                    .set(&PoolExtKey::UtilizationAutoPaused, &true);
                 emit_event(env, 1, (Symbol::new(env, "util_auto_pause"),), (util, threshold));
             }
         } else if was_paused {
             env.storage()
                 .instance()
-                .set(&FeatureKey::UtilizationAutoPaused, &false);
+                .set(&PoolExtKey::UtilizationAutoPaused, &false);
             emit_event(env, 1, (Symbol::new(env, "util_pause_clr"),), (util, threshold));
         }
     }
@@ -1806,7 +1839,7 @@ impl LendingPoolContract {
         if threshold == 0 || util < threshold {
             env.storage()
                 .instance()
-                .set(&FeatureKey::UtilizationAutoPaused, &false);
+                .set(&PoolExtKey::UtilizationAutoPaused, &false);
             emit_event(env, 1, (Symbol::new(env, "util_pause_clr"),), (util, threshold));
             return Ok(());
         }
@@ -2835,6 +2868,9 @@ impl LendingPoolContract {
             Self::set_total_deposited(&env, total_dep);
             Self::refresh_utilization_auto_pause(&env);
 
+            // Track this deposit's commitment period for the early-exit fee.
+            early_exit_fee::record_deposit(&env, &investor, amount);
+
             // Track this deposit's independent withdrawal grace window when enabled.
             let grace_ledgers = Self::read_withdrawal_grace_ledgers(&env);
             if grace_ledgers > 0 {
@@ -2947,7 +2983,7 @@ impl LendingPoolContract {
         }
         env.storage()
             .instance()
-            .set(&FeatureKey::UtilizationPauseThresholdBps, &threshold_bps);
+            .set(&PoolExtKey::UtilizationPauseThresholdBps, &threshold_bps);
         Self::refresh_utilization_auto_pause(&env);
         env.storage()
             .instance()
@@ -2975,7 +3011,7 @@ impl LendingPoolContract {
         Self::authorize_admin_action(&env, &config.admin, "clear_utilization_auto_pause");
         env.storage()
             .instance()
-            .set(&FeatureKey::UtilizationAutoPaused, &false);
+            .set(&PoolExtKey::UtilizationAutoPaused, &false);
         env.storage()
             .instance()
             .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
@@ -3706,8 +3742,8 @@ impl LendingPoolContract {
         }
     }
 
-    /// The collateral value the price oracle puts on `loan_id`'s collateral,
-    /// in pool-token units.
+    /// The value the price oracle puts on `amount` units of collateral, in
+    /// pool-token units.
     ///
     /// Tries the primary oracle first; if its price is not fresh, falls back
     /// to the secondary oracle (if one is configured) and requires its price
@@ -3715,11 +3751,7 @@ impl LendingPoolContract {
     /// both sources failing comes back as `None` — the pool never guesses a
     /// value, and a read is blocked rather than silently approved when
     /// neither source has a usable price.
-    fn collateral_value_from_oracle(
-        env: &Env,
-        loan_id: &BytesN<32>,
-        loan: &LoanRecord,
-    ) -> Option<i128> {
+    fn oracle_value_for_amount(env: &Env, amount: i128) -> Option<i128> {
         let oracle: Address = env.storage().instance().get(&PoolExtKey::PriceOracle)?;
         let price = match Self::fresh_price_from(env, &oracle) {
             Some(price) => price,
@@ -3903,6 +3935,29 @@ impl LendingPoolContract {
     /// dependency, if one has been set.
     pub fn get_oracle_version_range(env: Env) -> Option<VersionRange> {
         Self::read_oracle_version_range(&env)
+    }
+
+    /// Set a secondary price oracle consulted only when the primary
+    /// (`PriceOracle`)'s price is stale. Must expose the same
+    /// `get_price() -> i128` interface. Admin-only.
+    pub fn set_fallback_price_oracle(env: Env, oracle: Address) -> Result<(), PoolError> {
+        let config = Self::read_config(&env)?;
+        Self::authorize_admin_action(&env, &config.admin, "set_fallback_price_oracle");
+        env.storage()
+            .instance()
+            .set(&PoolExtKey::FallbackPriceOracle, &oracle);
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+        emit_event(&env, 1, (Symbol::new(&env, "fb_oracle_set"),), oracle);
+        Ok(())
+    }
+
+    /// The fallback price oracle, if one is set.
+    pub fn get_fallback_price_oracle(env: Env) -> Option<Address> {
+        env.storage()
+            .instance()
+            .get(&PoolExtKey::FallbackPriceOracle)
     }
 
     /// Admin approves a pending loan request (defaults to zero interest-only months).
@@ -4370,7 +4425,7 @@ impl LendingPoolContract {
             .unwrap();
 
         if schedule.payments_made < 3 {
-            return Err(PoolError::InsufficientPaymentHistory);
+            return Err(PoolError::RefinanceNotEligible);
         }
 
         if schedule.payments_missed > 0 {
@@ -6179,7 +6234,7 @@ impl LendingPoolContract {
 
     /// Returns the collateral substitution currently awaiting admin
     /// approval for `loan_id`, if any.
-    pub fn get_pending_collateral_substitution(
+    pub fn get_pending_collat_substitution(
         env: Env,
         loan_id: BytesN<32>,
     ) -> Option<PendingCollateralSubstitution> {
@@ -6694,8 +6749,8 @@ impl LendingPoolContract {
                     keeper,
                     &keeper_reward,
                 );
-                let loan_seq = Self::next_loan_seq(env, &loan_id);
-                emit_event(env, 1, (Symbol::new(&env, "keeper_rewarded"), loan_id.clone()),
+                let loan_seq = Self::next_loan_seq(&env, &loan_id);
+                emit_event(&env, 1, (Symbol::new(&env, "keeper_rewarded"), loan_id.clone()),
                     (keeper.clone(), keeper_reward, loan_seq),);
             }
         }
@@ -6781,8 +6836,8 @@ impl LendingPoolContract {
             .instance()
             .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
 
-        let loan_seq = Self::next_loan_seq(env, &loan_id);
-        emit_event(env, 1, (soroban_sdk::symbol_short!("default"),),
+        let loan_seq = Self::next_loan_seq(&env, &loan_id);
+        emit_event(&env, 1, (soroban_sdk::symbol_short!("default"),),
             (
                 loan_id.clone(),
                 loan.borrower.clone(),
@@ -6790,8 +6845,8 @@ impl LendingPoolContract {
                 net_loss,
                 loan_seq,
             ),);
-        let loan_seq = Self::next_loan_seq(env, &loan_id);
-        emit_event(env, 1, (Symbol::new(&env, "loan_defaulted"),),
+        let loan_seq = Self::next_loan_seq(&env, &loan_id);
+        emit_event(&env, 1, (Symbol::new(&env, "loan_defaulted"),),
             (loan_id.clone(), net_loss, loan_seq),);
 
         Ok(())
@@ -7025,7 +7080,13 @@ impl LendingPoolContract {
                 base_fee_bps
             };
             let fee_amount = Self::calculate_fee_amount(amount, fee_bps);
-            let net_amount = amount - fee_amount;
+            // Early-exit fee: charged only on the slice of `amount` that must
+            // come from deposits still inside the commitment period. It is
+            // not transferred out, so it stays in pool liquidity.
+            let early_portion =
+                early_exit_fee::early_portion(&env, &investor, record.deposited, amount);
+            let early_exit_fee_amount = early_exit_fee::fee_for(&env, early_portion);
+            let net_amount = amount - fee_amount - early_exit_fee_amount;
 
             // Ensure net amount is positive
             if net_amount <= 0 {
@@ -7047,6 +7108,8 @@ impl LendingPoolContract {
 
             record.deposited -= amount;
             Self::set_investor(&env, &investor, &record);
+            early_exit_fee::consume(&env, &investor, early_portion);
+            early_exit_fee::record_fee(&env, &investor, early_portion, early_exit_fee_amount);
 
             // Update pool liquidity: reduce by net amount (fee stays in pool temporarily)
             let new_liquidity = liquidity - net_amount;
@@ -8688,13 +8751,13 @@ impl LendingPoolContract {
     /// verification-registry's own `version()` must fall inside for
     /// `set_verification_registry` to accept it. Admin-only. Can be updated
     /// at any time, with no redeploy, as the registry's version evolves.
-    pub fn set_verification_registry_version_range(
+    pub fn set_registry_version_range(
         env: Env,
         min: u32,
         max: u32,
     ) -> Result<(), PoolError> {
         let config = Self::read_config(&env)?;
-        Self::authorize_admin_action(&env, &config.admin, "set_verification_registry_version_range");
+        Self::authorize_admin_action(&env, &config.admin, "set_registry_version_range");
         if min > max {
             return Err(PoolError::InvalidAmount);
         }
@@ -8710,7 +8773,7 @@ impl LendingPoolContract {
 
     /// The configured compatible version range for the verification-registry
     /// dependency, if one has been set.
-    pub fn get_verification_registry_version_range(env: Env) -> Option<VersionRange> {
+    pub fn get_registry_version_range(env: Env) -> Option<VersionRange> {
         Self::read_verification_registry_version_range(&env)
     }
 
@@ -9353,7 +9416,7 @@ impl LendingPoolContract {
     }
 
     /// The early-repayment fee schedule `loan_id` was originated under.
-    pub fn get_loan_early_repayment_fee_schedule(
+    pub fn get_loan_early_fee_schedule(
         env: Env,
         loan_id: BytesN<32>,
     ) -> Result<EarlyRepaymentFeeSchedule, PoolError> {

@@ -386,7 +386,7 @@ fn test_schedule_change_does_not_alter_loans_already_originated() {
     let (_new_borrower, new_loan) = originate(&env, &f, 2);
 
     // The existing loan keeps the schedule it was issued under...
-    let kept = f.client.get_loan_early_repayment_fee_schedule(&old_loan);
+    let kept = f.client.get_loan_early_fee_schedule(&old_loan);
     assert_eq!(
         (kept.year1_bps, kept.year2_bps, kept.year3_plus_bps),
         SCHEDULE
@@ -394,7 +394,7 @@ fn test_schedule_change_does_not_alter_loans_already_originated() {
     assert_eq!(quoted_fee(&f, &old_loan), fee_at(SCHEDULE.0));
 
     // ...while the new loan is issued under the new one.
-    let fresh = f.client.get_loan_early_repayment_fee_schedule(&new_loan);
+    let fresh = f.client.get_loan_early_fee_schedule(&new_loan);
     assert_eq!((fresh.year1_bps, fresh.year2_bps, fresh.year3_plus_bps), (50, 40, 30));
     assert_eq!(quoted_fee(&f, &new_loan), fee_at(50));
 

@@ -284,7 +284,7 @@ fn test_refinance_fails_insufficient_history() {
     
     // 0 payments made, should fail
     let res = client.try_refinance_loan(&loan_id, &400u32, &24u32);
-    assert_eq!(res.err().unwrap().unwrap(), PoolError::InsufficientPaymentHistory);
+    assert_eq!(res.err().unwrap().unwrap(), PoolError::RefinanceNotEligible);
 }
 
 #[test]
