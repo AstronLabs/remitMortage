@@ -407,6 +407,8 @@ model LoanReviewStageTimer {
 }
 
 model LoanApplication {
+  acquisitionChannel String?
+  references         LoanReference[]
   id                 String           @id @default(uuid())
   applicantId        String
   applicant          Applicant        @relation(fields: [applicantId], references: [id])
@@ -969,6 +971,7 @@ enum WebhookSubscriptionStatus {
 /// Each subscription carries its own HMAC secret so secrets can be rotated
 /// per subscriber without affecting any other subscription.
 model WebhookSubscription {
+  lastTestAt DateTime?
   id          String                    @id @default(uuid())
   /// Human-readable label for the subscriber (e.g. "Acme Underwriter").
   label       String
@@ -1233,10 +1236,13 @@ model BankHoliday {
   createdAt DateTime @default(now())
 
   @@unique([country, date])
+}
+
 /// Server-side save point for an applicant's in-progress multi-step
 /// application (issue #1110), so it can be resumed on any device. One row per
 /// wallet; `data` holds the wizard's form values and is replaced on each save.
 model ApplicationProgress {
+  acquisitionChannel String?
   id             String   @id @default(uuid())
   stellarAddress String   @unique
   step           Int
@@ -1339,4 +1345,25 @@ model StatementDispute {
   @@index([loanApplicationId, statementPeriod])
   @@index([borrowerAddress])
   @@index([status, createdAt])
+}
+
+model LoanReference {
+  id String @id @default(uuid())
+  loanId String
+  loan LoanApplication @relation(fields: [loanId], references: [id], onDelete: Cascade)
+  encryptedContact String
+  outcome String @default("pending")
+  @@index([loanId])
+}
+
+model AdminRole {
+  name String @id
+  permissions String[]
+  assignments AdminAssignment[]
+}
+
+model AdminAssignment {
+  wallet String @id
+  roleName String
+  role AdminRole @relation(fields: [roleName], references: [name])
 }

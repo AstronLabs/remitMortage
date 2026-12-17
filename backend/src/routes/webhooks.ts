@@ -31,6 +31,7 @@ import {
   rotateSecret,
   confirmSecretRotation,
   replayDelivery,
+  sendTestEvent,
   verifyWebhookSignature,
   verifySubscriptionSignature,
   type EventTopic,

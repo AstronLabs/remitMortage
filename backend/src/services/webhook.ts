@@ -318,13 +318,15 @@ export function verifySignature(
 async function attemptPost(
   url: string,
   headers: Record<string, string>,
-  body: string
+  body: string,
+  redirect: "follow" | "error" = "follow"
 ): Promise<{ statusCode: number; responseBody: string; error?: never } | { error: string; statusCode?: number; responseBody?: string }> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
 
   try {
     const res = await fetch(url, {
+      redirect,
       method: "POST",
       // Forward the in-flight request's correlation ID so the subscriber's
       // logs join up with ours. Explicit `headers` still win if a caller
@@ -992,4 +994,18 @@ export async function sendWebhook(
     status: result.statusCode,
     responsePayload: result.responseBody,
   };
+}
+
+export async function sendTestEvent(sub: { url: string; secret: string }): Promise<boolean> {
+  const timestamp = String(Date.now());
+  const body = JSON.stringify({
+    topic: "webhook.test", synthetic: true, test: true,
+    data: { applicationId: "FAKE-TEST-ONLY", message: "Synthetic test delivery. No real application." },
+  });
+  const result = await attemptPost(sub.url, {
+    "X-Webhook-Topic": "webhook.test",
+    "X-Webhook-Timestamp": timestamp,
+    "X-Webhook-Signature": signPayload(decrypt(sub.secret), timestamp, body),
+  }, body, "error");
+  return !("error" in result) && result.statusCode >= 200 && result.statusCode < 300;
 }

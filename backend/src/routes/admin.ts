@@ -35,6 +35,11 @@ export {
 };
 
 import { Router, Request, Response } from "express";
+import type { LoanReference } from "@prisma/client";
+import { StrKey } from "@stellar/stellar-sdk";
+import { decrypt } from "../utils/crypto.js";
+import { acquisitionReport } from "../services/acquisition.js";
+import { permissions, presets } from "../security/adminPermissions.js";
 import { prisma } from "../services/db.js";
 import { sendWebhook } from "../services/webhook.js";
 import { runEscrowReconciliation } from "../jobs/escrowReconciliation.js";
@@ -1210,59 +1215,58 @@ adminRouter.delete("/calendar/holidays/:country/:date", requireAdmin, async (req
   }
 });
 
-// ── Deprecated API usage & manual verification fallback queue (#1195, #1196) ──
+adminRouter.get("/reports/acquisition", requireAdmin, async (_req, res) => {
+  res.json(await acquisitionReport());
+});
 
-adminRouter.get(
-  "/api-versions/deprecated-usage",
-  requireAdmin,
-  (_req: AuthenticatedRequest, res: Response) => {
-    return res.json({ endpoints: getDeprecatedEndpointUsage() });
+adminRouter.get("/loans/:id/references", requireAdmin, async (req, res) => {
+  const rows: Omit<LoanReference, "loanId">[] = await prisma.loanReference.findMany({
+    where: { loanId: String(req.params.id), loan: { deletedAt: null } },
+    select: { id: true, encryptedContact: true, outcome: true },
+  });
+  res.set("Cache-Control", "no-store").json(rows.map(({ encryptedContact, ...row }) => ({
+    ...row, ...JSON.parse(decrypt(encryptedContact)),
+  })));
+});
+
+adminRouter.patch("/loans/:id/references/:referenceId", requireAdmin, async (req, res) => {
+  const outcome = req.body?.outcome;
+  if (!["verified", "unverified", "unreachable"].includes(outcome)) return res.sendStatus(400);
+  const result = await prisma.loanReference.updateMany({
+    where: { id: String(req.params.referenceId), loanId: String(req.params.id), loan: { deletedAt: null } },
+    data: { outcome },
+  });
+  return result.count ? res.json({ outcome }) : res.sendStatus(404);
+});
+
+// Role management is deliberately absent from the delegable catalog.
+adminRouter.get("/roles", requireAdmin, async (_req, res) => {
+  res.json({ permissions, presets, roles: await prisma.adminRole.findMany() });
+});
+
+adminRouter.post("/roles", requireAdmin, async (req, res) => {
+  const { name, permissions: grants } = req.body ?? {};
+  if (typeof name !== "string" || !/^[a-z][a-z0-9_-]{0,49}$/.test(name) ||
+      Object.hasOwn(presets, name) || !Array.isArray(grants) || !grants.every(p => permissions.includes(p))) {
+    return res.sendStatus(400);
   }
-);
+  const result = await prisma.adminRole.createMany({
+    data: [{ name, permissions: [...new Set<string>(grants)] }], skipDuplicates: true,
+  });
+  return res.sendStatus(result.count ? 201 : 409);
+});
 
-adminRouter.get(
-  "/verification/manual-queue",
-  requireAdmin,
-  (req: AuthenticatedRequest, res: Response) => {
-    const provider =
-      req.query.provider === "identity" || req.query.provider === "employment"
-        ? (req.query.provider as VerificationProviderKind)
-        : undefined;
-    const status =
-      req.query.status === "PENDING_MANUAL_REVIEW" ||
-      req.query.status === "APPROVED" ||
-      req.query.status === "REJECTED"
-        ? (req.query.status as ManualVerificationReviewStatus)
-        : undefined;
-    const applicantAddress =
-      typeof req.query.applicantAddress === "string" ? req.query.applicantAddress : undefined;
+adminRouter.put("/roles/:wallet", requireAdmin, async (req, res) => {
+  const wallet = String(req.params.wallet);
+  const roleName = req.body?.roleName;
+  if (!StrKey.isValidEd25519PublicKey(wallet) || typeof roleName !== "string" ||
+      wallet.toLowerCase() === process.env.ADMIN_WALLET_ADDRESS?.toLowerCase()) return res.sendStatus(400);
+  if (!await prisma.adminRole.findUnique({ where: { name: roleName } })) return res.sendStatus(404);
+  await prisma.adminAssignment.upsert({ where: { wallet }, create: { wallet, roleName }, update: { roleName } });
+  return res.sendStatus(204);
+});
 
-    return res.json({
-      providerHealth: getVerificationProviderHealthMonitor().getAllHealth(),
-      items: listManualVerificationQueue({ provider, status, applicantAddress }),
-    });
-  }
-);
-
-adminRouter.post(
-  "/verification/manual-queue/:id/decision",
-  requireAdmin,
-  (req: AuthenticatedRequest, res: Response) => {
-    try {
-      const id = String(req.params.id);
-      const item = resolveManualVerificationReview({
-        id,
-        decision: req.body?.decision,
-        reviewedBy: req.user?.walletAddress ?? "admin-api-key",
-        notes: typeof req.body?.notes === "string" ? req.body.notes : undefined,
-      });
-      return res.json({ item });
-    } catch (err) {
-      if (err instanceof AppError) {
-        return res.status(err.statusCode).json({ error: err.code.toLowerCase(), code: err.code, message: err.message });
-      }
-      logger.error("Resolve manual verification review error", { err });
-      return res.status(500).json({ error: "failed_to_resolve_manual_verification" });
-    }
-  }
-);
+adminRouter.delete("/roles/:wallet", requireAdmin, async (req, res) => {
+  await prisma.adminAssignment.deleteMany({ where: { wallet: String(req.params.wallet) } });
+  res.sendStatus(204);
+});
