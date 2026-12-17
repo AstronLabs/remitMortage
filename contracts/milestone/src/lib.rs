@@ -1129,6 +1129,114 @@ impl MilestoneContract {
         Ok(())
     }
 
+    /// Admin waives a still-pending milestone: it will never be disbursed,
+    /// but — unlike leaving it `Proposed` or `Approved` forever — no longer
+    /// blocks `complete_project` for its loan. Admin-only, and only from
+    /// `Proposed` or `Approved` (a milestone already disbursed, disputed,
+    /// refunded, rejected, or waived cannot be waived).
+    pub fn waive_milestone(env: Env, proposal_id: BytesN<32>) -> Result<(), MilestoneError> {
+        let config = Self::read_config(&env)?;
+        config.admin.require_auth();
+
+        let mut record = Self::read_milestone(&env, &proposal_id)?;
+        if record.status != MilestoneStatus::Proposed && record.status != MilestoneStatus::Approved
+        {
+            return Err(MilestoneError::InvalidStatus);
+        }
+
+        record.status = MilestoneStatus::Waived;
+        Self::set_milestone(&env, &proposal_id, &record);
+        Self::bump_instance(&env);
+
+        env.events().publish((symbol_short!("ms_waive"),), proposal_id);
+
+        Ok(())
+    }
+
+    /// Close out a completed project and refund any remaining (undisbursed)
+    /// loan allotment to the borrower. Admin-only.
+    ///
+    /// Requires an order to have been set for `loan_id` via
+    /// `set_milestone_order` — the contract's only record of which
+    /// milestones belong to one project — and every milestone in it to be
+    /// `Disbursed`, `Refunded`, or `Waived`. The refunded amount always
+    /// equals whatever the lending pool reports as this loan's remaining
+    /// allotment at the time of the call: zero is a no-op (`Ok(0)`, no
+    /// cross-contract refund call made), never an error.
+    ///
+    /// # Errors
+    /// * `InvalidMilestoneOrder` — no milestone order was ever set for this
+    ///   loan, so there is nothing to confirm is complete.
+    /// * `InvalidStatus` — a milestone in the order is still `Proposed`,
+    ///   `Approved`, or `Disputed`.
+    /// * `RefundFailed` — the lending pool's borrower lookup or refund call
+    ///   did not succeed.
+    pub fn complete_project(env: Env, loan_id: BytesN<32>) -> Result<i128, MilestoneError> {
+        let config = Self::read_config(&env)?;
+        config.admin.require_auth();
+
+        let order = Self::get_milestone_order(env.clone(), loan_id.clone());
+        if order.is_empty() {
+            return Err(MilestoneError::InvalidMilestoneOrder);
+        }
+        for id in order.iter() {
+            let record = Self::read_milestone(&env, &id)?;
+            if !matches!(
+                record.status,
+                MilestoneStatus::Disbursed | MilestoneStatus::Refunded | MilestoneStatus::Waived
+            ) {
+                return Err(MilestoneError::InvalidStatus);
+            }
+        }
+
+        // Best-effort, graceful cross-contract read — same pattern as
+        // `chk_bgt`'s budget check: the lending pool is the sole source of
+        // truth for a loan's principal and disbursed total, so the
+        // milestone contract never keeps its own copy to drift out of sync.
+        let remaining_func: Symbol = Symbol::new(&env, "remaining_allotment");
+        let remaining_args: Vec<Val> = vec![&env, loan_id.clone().into_val(&env)];
+        let remaining: i128 = env
+            .try_invoke_contract::<i128, soroban_sdk::Error>(
+                &config.lending_pool,
+                &remaining_func,
+                remaining_args,
+            )
+            .ok()
+            .and_then(|r| r.ok())
+            .unwrap_or(0);
+
+        if remaining <= 0 {
+            return Ok(0);
+        }
+
+        let borrower_func = Symbol::new(&env, "get_loan_borrower");
+        let borrower: Option<Address> = env.invoke_contract(
+            &config.lending_pool,
+            &borrower_func,
+            vec![&env, loan_id.clone().into_val(&env)],
+        );
+        let depositor = borrower.ok_or(MilestoneError::RefundFailed)?;
+
+        let refund_func: Symbol = symbol_short!("refnd_ms");
+        let refund_args: Vec<Val> =
+            vec![&env, loan_id.clone().into_val(&env), remaining.into_val(&env)];
+        env.try_invoke_contract::<(), soroban_sdk::Error>(
+            &config.lending_pool,
+            &refund_func,
+            refund_args,
+        )
+        .map_err(|_| MilestoneError::RefundFailed)?
+        .map_err(|_| MilestoneError::RefundFailed)?;
+
+        Self::bump_instance(&env);
+        env.events().publish(
+            (symbol_short!("ms_done"), loan_id),
+            (remaining, depositor),
+        );
+
+        Ok(remaining)
+    }
+
     /// Fetch a milestone record by proposal ID.
     pub fn get_milestone(
         env: Env,
