@@ -19,6 +19,7 @@ mod events;
 mod pause_reason;
 mod referral;
 mod servicing_transfer;
+mod hardship_extension;
 mod types;
 
 #[cfg(test)]
