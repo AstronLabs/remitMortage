@@ -223,6 +223,7 @@ const ENCRYPTED_FIELDS = [
   "addressCity",
   "addressState",
   "addressPostalCode",
+  "accessibilityPreference",
 ] as const;
 
 function encryptFields<T extends Record<string, any>>(data: T): T {

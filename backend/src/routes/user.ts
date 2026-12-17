@@ -13,6 +13,11 @@ import {
   type CommunicationChannel,
   type CommunicationPreferenceUpdate,
 } from "../services/communicationPreferences.js";
+import {
+  getAccessibilityPreferenceByAddress,
+  parseAccessibilityPreference,
+  setAccessibilityPreference,
+} from "../services/accessibilityPreference.js";
 import logger from "../utils/logger.js";
 
 export const userRouter = Router();
@@ -180,6 +185,83 @@ userRouter.get("/communication-preferences", async (req: AuthenticatedRequest, r
   } catch (error) {
     logger.error("Failed to fetch communication preferences", { walletAddress, error });
     return res.status(500).json({ error: "internal_error", message: "Failed to fetch communication preferences" });
+  }
+});
+
+/**
+ * @openapi
+ * /api/user/accessibility-preference:
+ *   get:
+ *     summary: Read the applicant's own accessibility preference (issue #1202)
+ *     tags:
+ *       - User Communication Preferences
+ *     security:
+ *       - BearerAuth: []
+ *     responses:
+ *       200:
+ *         description: "`{ accessibilityPreference }`, null when none is recorded."
+ *       404:
+ *         description: No applicant record for this wallet.
+ *   put:
+ *     summary: Record or clear the applicant's accessibility preference
+ *     description: >-
+ *       Optional. Staff see it when assisting the applicant. It never affects
+ *       scoring or underwriting. Send null or an empty string to clear it.
+ *     tags:
+ *       - User Communication Preferences
+ *     security:
+ *       - BearerAuth: []
+ *     requestBody:
+ *       required: true
+ *       content:
+ *         application/json:
+ *           schema:
+ *             type: object
+ *             properties:
+ *               accessibilityPreference: { type: string, nullable: true, maxLength: 500 }
+ *     responses:
+ *       200:
+ *         description: The stored preference.
+ *       400:
+ *         description: Not a string, or longer than 500 characters.
+ *       404:
+ *         description: No applicant record for this wallet.
+ */
+userRouter.get("/accessibility-preference", async (req: AuthenticatedRequest, res: Response) => {
+  const walletAddress = req.user?.walletAddress;
+  if (!walletAddress) {
+    return res.status(401).json({ error: "unauthorized", message: "User wallet address required" });
+  }
+  try {
+    const accessibilityPreference = await getAccessibilityPreferenceByAddress(walletAddress);
+    if (accessibilityPreference === undefined) {
+      return res.status(404).json({ error: "applicant_not_found" });
+    }
+    return res.json({ accessibilityPreference });
+  } catch (error) {
+    logger.error("Failed to read accessibility preference", { walletAddress, error });
+    return res.status(500).json({ error: "internal_error" });
+  }
+});
+
+userRouter.put("/accessibility-preference", async (req: AuthenticatedRequest, res: Response) => {
+  const walletAddress = req.user?.walletAddress;
+  if (!walletAddress) {
+    return res.status(401).json({ error: "unauthorized", message: "User wallet address required" });
+  }
+  const parsed = parseAccessibilityPreference(req.body?.accessibilityPreference);
+  if (!parsed.ok) {
+    return res.status(400).json({ error: "invalid_accessibility_preference", message: parsed.message });
+  }
+  try {
+    const accessibilityPreference = await setAccessibilityPreference(walletAddress, parsed.value);
+    if (accessibilityPreference === undefined) {
+      return res.status(404).json({ error: "applicant_not_found" });
+    }
+    return res.json({ accessibilityPreference });
+  } catch (error) {
+    logger.error("Failed to update accessibility preference", { walletAddress, error });
+    return res.status(500).json({ error: "internal_error" });
   }
 });
 
