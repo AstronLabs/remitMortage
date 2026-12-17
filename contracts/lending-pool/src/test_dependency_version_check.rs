@@ -97,7 +97,7 @@ fn set_verification_registry_succeeds_with_a_compatible_version() {
     let registry = fresh_registry(&env);
 
     assert_eq!(registry.version(), 1);
-    pool.client.set_verification_registry_version_range(&1, &1);
+    pool.client.set_registry_version_range(&1, &1);
     pool.client.set_verification_registry(&registry.address);
     assert_eq!(pool.client.get_verification_registry(), Some(registry.address));
 }
@@ -108,7 +108,7 @@ fn set_verification_registry_fails_clearly_with_an_incompatible_version() {
     let pool = setup(&env);
     let registry = fresh_registry(&env);
 
-    pool.client.set_verification_registry_version_range(&2, &5);
+    pool.client.set_registry_version_range(&2, &5);
     let res = pool.client.try_set_verification_registry(&registry.address);
     assert_eq!(
         res.err().unwrap().unwrap(),

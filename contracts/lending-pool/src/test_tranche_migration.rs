@@ -7,7 +7,10 @@
 
 use super::*;
 use crate::test_support::{funded, has_event, setup, Pool};
-use soroban_sdk::{testutils::Ledger as _, Address, BytesN, Env};
+use soroban_sdk::{
+    testutils::{Address as _, Ledger as _},
+    Address, BytesN, Env,
+};
 
 const UNIT: i128 = 1_0000000;
 const PRINCIPAL: i128 = 10_000 * UNIT;

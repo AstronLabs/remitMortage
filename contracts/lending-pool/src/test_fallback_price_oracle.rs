@@ -10,7 +10,10 @@
 use super::*;
 use crate::test_support::{funded, has_event, setup, Pool};
 use oracle_price::{AggregationConfig, OraclePriceContract, OraclePriceContractClient};
-use soroban_sdk::{testutils::Address as _, Address, BytesN, Env, Symbol};
+use soroban_sdk::{
+    testutils::{Address as _, Ledger as _},
+    Address, BytesN, Env, Symbol,
+};
 
 const UNIT: i128 = 1_0000000;
 const PRINCIPAL: i128 = 7_000 * UNIT;
