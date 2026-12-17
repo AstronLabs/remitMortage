@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: MIT
 
 import React, { useMemo, useState } from "react";
+import { TriangleAlert } from "lucide-react";
 import {
   buildAmortizationSchedule,
   formatRateBps,
@@ -42,6 +43,13 @@ export interface AmortizationScheduleTableProps {
    * pin the table to the loan's actual on-chain configuration.
    */
   interactive?: boolean;
+  /**
+   * The true amount due on the final installment for a balloon-structured
+   * loan, in stroops. Absent or equal to the regular monthly payment leaves
+   * the table completely unaffected — only a larger final payment gets the
+   * balloon callout (#1213).
+   */
+  balloonAmount?: bigint;
 }
 
 /**
@@ -63,6 +71,7 @@ export default function AmortizationScheduleTable({
   paymentsMade = 0,
   symbol = "USDC",
   interactive = true,
+  balloonAmount,
 }: AmortizationScheduleTableProps) {
   const [termMonths, setTermMonths] = useState(durationMonths);
   const [rateBps, setRateBps] = useState(interestRateBps);
@@ -86,6 +95,18 @@ export default function AmortizationScheduleTable({
   const isProjection =
     interactive &&
     (activeTerm !== durationMonths || activeRate !== interestRateBps);
+
+  // Only a final payment genuinely larger than the regular installment gets
+  // the balloon treatment — a balloonAmount equal to (or smaller than) the
+  // regular payment is just the ordinary final-row rounding remainder
+  // `buildAmortizationSchedule` already attaches, not a real balloon.
+  const hasBalloon =
+    balloonAmount !== undefined &&
+    summary.monthlyPayment > 0n &&
+    balloonAmount > summary.monthlyPayment;
+  const balloonMultiple = hasBalloon
+    ? Number(balloonAmount) / Number(summary.monthlyPayment)
+    : null;
 
   const resetToLoanTerms = () => {
     setTermMonths(durationMonths);
@@ -224,19 +245,38 @@ export default function AmortizationScheduleTable({
             <tbody>
               {rows.map((row) => {
                 const style = STATUS_STYLES[row.status];
+                const isBalloonRow = hasBalloon && row.month === rows.length;
+                const displayPayment = isBalloonRow ? balloonAmount! : row.payment;
                 return (
                   <tr
                     key={row.month}
                     data-status={row.status}
+                    data-balloon={isBalloonRow || undefined}
                     className={`border-t border-[var(--text-muted)]/10 ${
                       row.status === "paid" ? "opacity-60" : ""
-                    } ${row.status === "due" ? "bg-amber-500/5" : ""}`}
+                    } ${row.status === "due" && !isBalloonRow ? "bg-amber-500/5" : ""} ${
+                      isBalloonRow
+                        ? "bg-indigo-500/10 outline outline-2 outline-indigo-500/40 -outline-offset-2"
+                        : ""
+                    }`}
                   >
                     <th scope="row" className="px-3 py-2 font-normal">
                       {row.month}
                     </th>
                     <td className="px-3 py-2 text-right tabular-nums">
-                      {formatStroops(row.payment)}
+                      <div>{formatStroops(displayPayment)}</div>
+                      {isBalloonRow && (
+                        <div
+                          data-testid="balloon-callout"
+                          className="mt-1 flex items-center justify-end gap-1 text-xs font-semibold text-indigo-400"
+                        >
+                          <TriangleAlert className="h-3.5 w-3.5" aria-hidden="true" />
+                          <span>
+                            Balloon payment — {balloonMultiple!.toFixed(1)}× your regular
+                            payment
+                          </span>
+                        </div>
+                      )}
                     </td>
                     <td className="px-3 py-2 text-right tabular-nums">
                       {formatStroops(row.principal)}
