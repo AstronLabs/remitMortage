@@ -149,6 +149,9 @@ mod test_admin_transfer;
 mod test_request_cooldown;
 
 #[cfg(test)]
+mod test_vote_weight_decay;
+
+#[cfg(test)]
 mod test_repayment_reference;
 
 #[cfg(test)]
@@ -169,7 +172,7 @@ pub use crate::types::{
     PendingHaircutChange, PendingRateCurveChange,
     PendingUpgradeRecord, PendingWindDown, PoolConfig, PoolExtKey, PoolHealth, ProofOfReserves,
     QueuedWithdrawal, RepaymentAssetRecord, RepaymentSchedule, RestructureProposal, RiskTier,
-    ScheduleView, Tranche, TrancheInfo, VersionRange, WindDownStatus, YieldMode,
+    ScheduleView, Tranche, TrancheInfo, VersionRange, VoteWeightDecay, WindDownStatus, YieldMode,
 };
 use soroban_sdk::xdr::ToXdr;
 use soroban_sdk::{
@@ -10294,6 +10297,107 @@ impl LendingPoolContract {
             Some(last) => env.ledger().sequence() >= last.saturating_add(period),
             None => false,
         }
+    }
+
+    // ── Governance Vote-Weight Decay ────────────────────────────────────
+
+    /// Configure how a dormant position's governance vote weight decays.
+    /// Admin-only.
+    ///
+    /// The position keeps full weight for `grace_ledgers` after its last
+    /// deposit, withdrawal or claim, then decays linearly over
+    /// `decay_ledgers` to `floor_bps` of full weight. Pass
+    /// `decay_ledgers == 0` to disable decay (the deployment default).
+    /// Decay only ever reduces `get_governance_vote_weight`; deposits,
+    /// withdrawals, yield and loss allocation are unaffected.
+    pub fn set_vote_weight_decay(
+        env: Env,
+        grace_ledgers: u32,
+        decay_ledgers: u32,
+        floor_bps: u32,
+    ) -> Result<(), PoolError> {
+        let config = Self::read_config(&env)?;
+        Self::authorize_admin_action(&env, &config.admin, "set_vote_weight_decay");
+        if floor_bps > BPS_SCALE {
+            return Err(PoolError::InvalidAmount);
+        }
+
+        let decay = VoteWeightDecay {
+            grace_ledgers,
+            decay_ledgers,
+            floor_bps,
+        };
+        env.storage()
+            .instance()
+            .set(&PoolExtKey::VoteWeightDecay, &decay);
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+
+        emit_event(
+            &env,
+            1,
+            (symbol_short!("set_vdcy"),),
+            (grace_ledgers, decay_ledgers, floor_bps),
+        );
+
+        Ok(())
+    }
+
+    /// Get the configured vote-weight decay, or `None` if decay was never set.
+    pub fn get_vote_weight_decay(env: Env) -> Option<VoteWeightDecay> {
+        env.storage().instance().get(&PoolExtKey::VoteWeightDecay)
+    }
+
+    /// Current governance vote-weight multiplier for `investor`, in basis
+    /// points of full weight (`10_000` = undecayed).
+    ///
+    /// Any deposit, withdrawal or claim restamps the investor's activity
+    /// ledger, so a single qualifying action restores `10_000` immediately.
+    pub fn get_vote_weight_multiplier_bps(env: Env, investor: Address) -> u32 {
+        let full = BPS_SCALE;
+        let decay: VoteWeightDecay = match env
+            .storage()
+            .instance()
+            .get(&PoolExtKey::VoteWeightDecay)
+        {
+            Some(decay) => decay,
+            None => return full,
+        };
+        if decay.decay_ledgers == 0 {
+            return full;
+        }
+        let last = match env
+            .storage()
+            .persistent()
+            .get::<FeatureKey, u32>(&FeatureKey::InvestorLastActivity(investor))
+        {
+            Some(last) => last,
+            None => return full,
+        };
+
+        let idle = env.ledger().sequence().saturating_sub(last);
+        if idle <= decay.grace_ledgers {
+            return full;
+        }
+        let elapsed = (idle - decay.grace_ledgers).min(decay.decay_ledgers) as u64;
+        let span = (full - decay.floor_bps) as u64;
+        full - (span * elapsed / decay.decay_ledgers as u64) as u32
+    }
+
+    /// Governance vote weight of `investor`'s position: their deposited
+    /// principal scaled by `get_vote_weight_multiplier_bps`.
+    ///
+    /// Read-only. This is the only value decay touches — the position's
+    /// recorded principal, accrued yield and withdrawable balance stay
+    /// exactly as they are.
+    pub fn get_governance_vote_weight(env: Env, investor: Address) -> i128 {
+        let record = Self::read_investor(&env, &investor);
+        if record.deposited <= 0 {
+            return 0;
+        }
+        let bps = Self::get_vote_weight_multiplier_bps(env, investor) as i128;
+        record.deposited * bps / BPS_SCALE as i128
     }
 
     /// Get the currently configured per-day late-payment penalty in basis points.

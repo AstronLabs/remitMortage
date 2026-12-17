@@ -866,6 +866,10 @@ pub enum PoolExtKey {
     /// A borrower-proposed collateral substitution awaiting admin approval,
     /// keyed by loan ID. Absent means no proposal is pending.
     PendingCollateralSubstitution(BytesN<32>),
+    /// Admin-configured decay schedule for investors' governance vote
+    /// weight. Absent means decay is disabled and every position votes at
+    /// full weight.
+    VoteWeightDecay,
 }
 
 /// Borrower risk tier, derived from the anchored verification score. Lower
@@ -1129,6 +1133,26 @@ pub struct LoanCollateralRecord {
     /// Does not affect the face-value amounts above — only how much of that
     /// face value counts toward meeting `min_collateral_ratio_bps`.
     pub asset_class: Symbol,
+}
+
+/// Governance vote-weight decay for dormant investor positions (see
+/// `set_vote_weight_decay`).
+///
+/// Measured from the investor's last deposit, withdrawal or claim. The
+/// position votes at full weight for `grace_ledgers`, then its weight falls
+/// linearly over `decay_ledgers` down to `floor_bps` of full weight, and
+/// stays there until the next qualifying activity resets it. Only governance
+/// vote weight decays; the position's economic claim is never touched.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct VoteWeightDecay {
+    /// Ledgers of inactivity tolerated before any decay starts.
+    pub grace_ledgers: u32,
+    /// Ledgers over which weight falls from full to `floor_bps`. `0`
+    /// disables decay entirely.
+    pub decay_ledgers: u32,
+    /// Weight, in basis points of full weight, a fully decayed position keeps.
+    pub floor_bps: u32,
 }
 
 /// A borrower-proposed replacement for a loan's collateral, awaiting admin
