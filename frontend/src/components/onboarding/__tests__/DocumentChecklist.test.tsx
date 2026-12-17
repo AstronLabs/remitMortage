@@ -121,4 +121,36 @@ describe("DocumentChecklist", () => {
     expect(screen.queryByTestId("document-action-income")).not.toBeInTheDocument();
     expect(screen.queryByTestId("document-action-bank_statement")).not.toBeInTheDocument();
   });
+
+  it("shows a documented example alongside the reason, with resubmission still available (#1215)", async () => {
+    const rejected = [
+      {
+        documentId: "document-0",
+        documentType: "property_contract",
+        status: "Rejected",
+        originalName: "property_contract.pdf",
+        uploadedAt: "2026-01-01T00:00:00.000Z",
+        reviewMessage: "Photo is too blurry to read",
+      },
+    ];
+    global.fetch = jest.fn().mockResolvedValue({ ok: true, json: async () => rejected }) as jest.Mock;
+
+    render(<DocumentChecklist applicantAddress="GApplicant" loanType="purchase" pollIntervalMs={60000} />);
+
+    await waitFor(() =>
+      expect(screen.getByTestId("document-item-property_contract")).toHaveAttribute(
+        "data-state",
+        "rejected"
+      )
+    );
+
+    // The specific reason...
+    expect(screen.getByText("Photo is too blurry to read")).toBeInTheDocument();
+    // ...its documented example...
+    expect(
+      screen.getByTestId("document-rejection-example-property_contract")
+    ).toHaveTextContent(/hold the camera steady/i);
+    // ...and the resubmission control, all on the same screen.
+    expect(screen.getByLabelText("Resubmit Property purchase agreement")).toBeInTheDocument();
+  });
 });

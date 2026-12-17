@@ -854,6 +854,18 @@ pub enum PoolExtKey {
     /// verification-registry dependency. Absent means no compatibility
     /// check is enforced.
     VerificationRegistryVersionRange,
+    /// The investor tranche a loan is tagged under for reporting and
+    /// migration purposes (see `migrate_loan_tranche`). Absent means
+    /// `Tranche::Junior` — today's implicit default, since the loss
+    /// waterfall already drains Junior capital before Senior's.
+    LoanTranche(BytesN<32>),
+    /// Sum of `outstanding_debt` across every loan currently tagged to this
+    /// tranche. Checked against the tranche's own deposited capital before
+    /// `migrate_loan_tranche` lets a loan move in. Absent means `0`.
+    TrancheLoanExposure(Tranche),
+    /// A borrower-proposed collateral substitution awaiting admin approval,
+    /// keyed by loan ID. Absent means no proposal is pending.
+    PendingCollateralSubstitution(BytesN<32>),
 }
 
 /// Borrower risk tier, derived from the anchored verification score. Lower
@@ -1117,6 +1129,17 @@ pub struct LoanCollateralRecord {
     /// Does not affect the face-value amounts above — only how much of that
     /// face value counts toward meeting `min_collateral_ratio_bps`.
     pub asset_class: Symbol,
+}
+
+/// A borrower-proposed replacement for a loan's collateral, awaiting admin
+/// approval (see `propose_collateral_substitution`).
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct PendingCollateralSubstitution {
+    /// Replacement collateral amount, at face value.
+    pub new_amount: i128,
+    /// Replacement collateral's asset class.
+    pub new_asset_class: Symbol,
 }
 
 /// A locked payoff quote: the exact amount that settles the loan if paid

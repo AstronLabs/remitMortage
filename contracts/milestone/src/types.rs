@@ -44,6 +44,10 @@ pub enum MilestoneStatus {
     /// eligibility for the first-submission performance bonus even after a
     /// successful resubmission and approval.
     Rejected = 6,
+    /// Admin-waived: this milestone will never be disbursed, but does not
+    /// block `complete_project` the way an unresolved `Proposed` or
+    /// `Approved` milestone would. Terminal, like `Disbursed`/`Refunded`.
+    Waived = 7,
 }
 
 /// Milestone record stored on-chain.

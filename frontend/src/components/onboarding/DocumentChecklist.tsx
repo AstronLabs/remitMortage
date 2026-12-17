@@ -244,6 +244,14 @@ export default function DocumentChecklist({
                         {item.rejectionReason}
                       </p>
                     )}
+                    {item.rejectionExample && (
+                      <p
+                        data-testid={`document-rejection-example-${item.type}`}
+                        className="mt-1 text-xs text-slate-400"
+                      >
+                        {item.rejectionExample}
+                      </p>
+                    )}
                   </div>
                   <div className="flex shrink-0 items-center gap-2">
                     <span className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs font-semibold ${STATE_STYLES[item.state]}`}>

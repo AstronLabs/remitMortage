@@ -136,5 +136,22 @@ describe("buildDocumentChecklist (issue #1112)", () => {
       doc("identity", "rejected", "2026-01-01T00:00:00.000Z"),
     ]);
     expect(identity.rejectionReason).toBe("No reason was provided by the reviewer.");
+    expect(identity.rejectionExample).toBeUndefined();
+  });
+
+  it("adds a documented example when the rejection reason matches a known category (#1215)", () => {
+    const [identity] = buildDocumentChecklist("purchase", [
+      doc("identity", "rejected", "2026-01-01T00:00:00.000Z", "Photo is too blurry to read"),
+    ]);
+    expect(identity.rejectionReason).toBe("Photo is too blurry to read");
+    expect(identity.rejectionExample).toMatch(/hold the camera steady/i);
+  });
+
+  it("omits the example when the rejection reason has no documented fix", () => {
+    const [identity] = buildDocumentChecklist("purchase", [
+      doc("identity", "rejected", "2026-01-01T00:00:00.000Z", "Please provide additional paperwork."),
+    ]);
+    expect(identity.rejectionReason).toBe("Please provide additional paperwork.");
+    expect(identity.rejectionExample).toBeUndefined();
   });
 });
