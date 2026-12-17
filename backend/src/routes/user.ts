@@ -375,3 +375,37 @@ userRouter.put("/communication-preferences", async (req: AuthenticatedRequest, r
     return res.status(500).json({ error: "internal_error", message: "Failed to update communication preferences" });
   }
 });
+
+/**
+ * @openapi
+ * /api/user/on-behalf-of-actions:
+ *   get:
+ *     summary: List on-behalf-of actions an admin has taken on your account
+ *     description: >-
+ *       Returns every internal admin-tool action recorded against this
+ *       account (issue #1097), each with the admin who took it, what the
+ *       action was, and the reason entered for it.
+ *     tags:
+ *       - User
+ *     security:
+ *       - BearerAuth: []
+ *     responses:
+ *       200:
+ *         description: The list of on-behalf-of actions taken on this account.
+ *       401:
+ *         description: Authentication token missing or invalid.
+ */
+userRouter.get("/on-behalf-of-actions", async (req: AuthenticatedRequest, res: Response) => {
+  const walletAddress = req.user?.walletAddress;
+  if (!walletAddress) {
+    return res.status(401).json({ error: "unauthorized", message: "User wallet address required" });
+  }
+
+  try {
+    const actions = await getOnBehalfOfActionsForUser(walletAddress);
+    return res.json({ actions });
+  } catch (error) {
+    logger.error("Failed to fetch on-behalf-of actions", { walletAddress, error });
+    return res.status(500).json({ error: "internal_error", message: "Failed to fetch on-behalf-of actions" });
+  }
+});

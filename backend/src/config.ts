@@ -206,6 +206,8 @@ export interface Config {
   webhookAutoDisableStaleAfterMs: number;
   /** Optional email notified when a webhook subscription is auto-paused. */
   webhookAutoDisableNotifyEmail: string | null;
+  /** Maximum serialized size (bytes) of one outbound webhook delivery body before it is paginated (issue #1100). */
+  webhookMaxPayloadSize: number;
   /**
    * Recipient notified when an admin session is rejected by device binding
    * (issue #886) — a copied cookie, a revoked device, a replayed signature.
@@ -477,6 +479,7 @@ export function loadConfig(): Config {
       10
     ),
     webhookAutoDisableNotifyEmail: process.env.WEBHOOK_AUTO_DISABLE_NOTIFY_EMAIL || null,
+    webhookMaxPayloadSize: parseInt(process.env.WEBHOOK_MAX_PAYLOAD_SIZE || "65536", 10),
     adminAlertEmail:
       process.env.ADMIN_ALERT_EMAIL ||
       process.env.OPS_FALLBACK_ALERT_EMAIL ||

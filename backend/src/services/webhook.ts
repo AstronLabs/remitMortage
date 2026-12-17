@@ -32,6 +32,12 @@
  *   expected = HMAC-SHA256(sharedSecret, timestamp + "." + rawBody).hex()
  *   safe_compare(expected, signature.replace("sha256=",""))
  *   assert abs(now - timestamp) < TOLERANCE_MS   // replay protection
+ *
+ * Pagination (issue #1100): an event carrying a `records` list too large to
+ * fit under `config.webhookMaxPayloadSize` in one delivery is split into
+ * several deliveries by `paginateEventData`, each signed and sent
+ * independently. See `WebhookPagination` and the `/api/webhooks/schemas`
+ * docs for the subscriber-side reassembly convention.
  */
 
 import crypto from "crypto";
@@ -106,8 +112,30 @@ export interface WebhookPayload {
     borrower: string;
     amount: string;
     ledger: number;
+    /**
+     * Present only for an event carrying a list of affected records too
+     * large to fit in one delivery (issue #1100) — each entry is one record;
+     * see `pagination` for how to reassemble the full list.
+     */
+    records?: Array<Record<string, unknown>>;
+    /** Present only on one page of a paginated event (issue #1100). */
+    pagination?: WebhookPagination;
   };
 }
+
+/**
+ * Identifies one page of a paginated event (issue #1100). Every page of the
+ * same logical event shares `eventId`; concatenating `data.records` across
+ * pages 1..pageCount, in order, reproduces the full original record list.
+ */
+export interface WebhookPagination {
+  eventId: string;
+  page: number;
+  pageCount: number;
+}
+
+/** Default cap (bytes) on one outbound webhook delivery body before it is paginated. */
+export const DEFAULT_MAX_WEBHOOK_PAYLOAD_SIZE = 64 * 1024;
 
 export interface DispatchResult {
   deliveryId: string;
@@ -139,6 +167,55 @@ export function shapeWebhookPayload(
     return { deliveryId, topic, timestamp, data };
   }
   return { schemaVersion: CURRENT_WEBHOOK_SCHEMA_VERSION, ...payload };
+}
+
+/**
+ * Splits an event's `data.records` into as many pages as needed so no single
+ * outbound delivery body exceeds `maxBytes` (issue #1100). Data with no
+ * `records` (every event type today) or small enough to send in one piece is
+ * returned as a single, unpaginated page — unchanged from before this
+ * existed.
+ *
+ * Each record is kept whole: a single record whose own JSON representation
+ * exceeds `maxBytes` still ships alone on its own page rather than being
+ * dropped, so delivery never silently loses data.
+ */
+export function paginateEventData(
+  data: WebhookPayload["data"],
+  maxBytes: number = DEFAULT_MAX_WEBHOOK_PAYLOAD_SIZE
+): WebhookPayload["data"][] {
+  const { records, pagination: _ignored, ...fixedFields } = data;
+  if (!records || records.length === 0) return [data];
+
+  if (Buffer.byteLength(JSON.stringify(data), "utf8") <= maxBytes) {
+    return [data];
+  }
+
+  const eventId = crypto.randomUUID();
+  const chunks: Array<Record<string, unknown>[]> = [];
+  let current: Record<string, unknown>[] = [];
+
+  for (const record of records) {
+    const candidate = [...current, record];
+    const candidateSize = Buffer.byteLength(
+      JSON.stringify({ ...fixedFields, records: candidate }),
+      "utf8"
+    );
+    if (candidateSize > maxBytes && current.length > 0) {
+      chunks.push(current);
+      current = [record];
+    } else {
+      current = candidate;
+    }
+  }
+  if (current.length > 0) chunks.push(current);
+
+  const pageCount = chunks.length;
+  return chunks.map((chunk, index) => ({
+    ...fixedFields,
+    records: chunk,
+    pagination: { eventId, page: index + 1, pageCount },
+  }));
 }
 
 // ---------------------------------------------------------------------------
@@ -699,33 +776,51 @@ async function _dispatchEventAsync(
 
   if (subscriptions.length === 0) return;
 
-  // Enqueue a BullMQ job per subscription for load-balanced delivery
-  const results = await Promise.allSettled(
-    subscriptions.map((sub: any) => {
-      const retryPolicy = resolveSubscriptionRetryPolicy(sub.id, {
-        retryCount: sub.retryCount,
-        backoffMs: sub.backoffMs,
-        backoffIntervalMs: sub.backoffIntervalMs,
-      });
-      return queueService.addWebhookJob({
+  // An event whose record list is too large to fit in one delivery (issue
+  // #1100) is split into pages here, once, before fan-out — every
+  // subscription gets the same pages, each enqueued as its own independent
+  // job (and so with its own retries).
+  let maxPayloadSize = DEFAULT_MAX_WEBHOOK_PAYLOAD_SIZE;
+  try {
+    maxPayloadSize = loadConfig().webhookMaxPayloadSize;
+  } catch {
+    // Keep the default if config isn't loadable (e.g. in isolated tests).
+  }
+  const pages = paginateEventData(data, maxPayloadSize);
+
+  // Enqueue a BullMQ job per subscription per page for load-balanced delivery.
+  const jobs: Array<{ subscriptionId: string; promise: Promise<unknown> }> = [];
+  for (const sub of subscriptions as any[]) {
+    const retryPolicy = resolveSubscriptionRetryPolicy(sub.id, {
+      retryCount: sub.retryCount,
+      backoffMs: sub.backoffMs,
+      backoffIntervalMs: sub.backoffIntervalMs,
+    });
+    for (const pageData of pages) {
+      jobs.push({
         subscriptionId: sub.id,
-        url: sub.url,
-        encryptedSecret: sub.secret,
-        topic,
-        data,
-        webhookSchemaVersion: sub.webhookSchemaVersion,
-      } as WebhookJobData, {
-        attempts: retryPolicy.totalAttempts,
-        backoff: { type: "exponential", delay: retryPolicy.backoffMs },
+        promise: queueService.addWebhookJob({
+          subscriptionId: sub.id,
+          url: sub.url,
+          encryptedSecret: sub.secret,
+          topic,
+          data: pageData,
+          webhookSchemaVersion: sub.webhookSchemaVersion,
+        } as WebhookJobData, {
+          attempts: retryPolicy.totalAttempts,
+          backoff: { type: "exponential", delay: retryPolicy.backoffMs },
+        }),
       });
-    })
-  );
+    }
+  }
+
+  const results = await Promise.allSettled(jobs.map((job) => job.promise));
 
   for (let i = 0; i < results.length; i++) {
     const result = results[i];
     if (result.status === "rejected") {
       logger.error("[webhook] failed to enqueue job", {
-        subscriptionId: subscriptions[i]?.id,
+        subscriptionId: jobs[i]?.subscriptionId,
         error: result.reason instanceof Error ? result.reason.message : String(result.reason),
       });
     }

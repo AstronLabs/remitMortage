@@ -119,6 +119,10 @@ export async function initiateServicingTransfer(input: InitiateServicingTransfer
       effectiveDate,
       reason,
       initiatedBy: input.initiatedBy,
+      // Snapshot for the servicer performance scorecard (issue #1099): this
+      // loan's missed-payment count at the instant of transfer is the line
+      // that splits "under the old servicer" from "under the new one."
+      missedPaymentsAtTransfer: loan.missedPayments,
     },
   });
 

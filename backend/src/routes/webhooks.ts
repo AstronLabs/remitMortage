@@ -104,7 +104,20 @@ function isValidUrl(raw: string): boolean {
  * /api/webhooks/schemas:
  *   get:
  *     summary: List published webhook payload schemas
- *     description: Public index of every event type and schema version.
+ *     description: >
+ *       Public index of every event type and schema version.
+ *
+ *       **Pagination convention (issue #1100):** an event whose full payload
+ *       would exceed the server's configured size limit is split into
+ *       multiple deliveries instead of one oversized one. A paginated
+ *       delivery's `data` carries a `pagination: { eventId, page, pageCount }`
+ *       object alongside a `records` array holding that page's slice of the
+ *       event's full record list. Every page of the same logical event
+ *       shares `eventId`; collect all deliveries with that `eventId`, sort by
+ *       `pagination.page` ascending, and concatenate their `data.records`
+ *       arrays to reconstruct the complete, original list. A delivery with no
+ *       `pagination` field was never paginated — its payload is the whole
+ *       event as-is.
  *     tags: [Webhooks]
  *     responses:
  *       200:
