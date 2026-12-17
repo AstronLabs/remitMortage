@@ -46,6 +46,9 @@ mod test_yield_mode;
 mod test_batch_yield_payout;
 
 #[cfg(test)]
+mod test_first_payment_grace_period;
+
+#[cfg(test)]
 mod test_daily_repayment_cap;
 
 #[cfg(test)]
@@ -1656,6 +1659,15 @@ impl LendingPoolContract {
             .instance()
             .get(&DataKey::GracePeriodLedgers)
             .unwrap_or(GRACE_PERIOD_LEDGERS)
+    }
+
+    /// The configured first-payment interest grace period (in ledgers),
+    /// counted from a loan's first disbursement. Absent or `0` means none.
+    fn read_first_payment_grace_ledgers(env: &Env) -> u32 {
+        env.storage()
+            .instance()
+            .get(&PoolExtKey::FirstPaymentGraceLedgers)
+            .unwrap_or(0)
     }
 
     /// The configured per-day late-payment penalty rate (in basis points),
@@ -4582,9 +4594,55 @@ impl LendingPoolContract {
             }
 
             // Accrue compound interest on existing outstanding debt, then add disbursed amount.
+            let is_first_disbursement = loan.disbursed == 0;
             Self::accrue_interest(&env, &mut loan);
             loan.disbursed += amount;
             loan.outstanding_debt = loan.outstanding_debt.saturating_add(amount);
+
+            // A configured first-payment grace period is counted from this,
+            // the loan's first disbursement. Pushing `last_interest_ledger`
+            // forward past the grace deadline makes `accrue_interest` skip
+            // accrual (it only ages the debt for ledgers already elapsed
+            // since that field) until the deadline passes, after which
+            // accrual resumes normally from zero elapsed — exactly "no
+            // interest during the grace window, normal accrual after."
+            // Shifting the schedule's `next_due_ledger` the same amount
+            // delays the first payment without changing how many payments
+            // the schedule has.
+            //
+            // Note: `accrue_interest`'s own early-return branch resets
+            // `last_interest_ledger` to the current ledger whenever it is
+            // called while `current <= last_interest_ledger` — so a second
+            // disbursement (or any other call that accrues) during the grace
+            // window ends the grace early, at that call's ledger, rather
+            // than at the originally configured deadline. It never accrues
+            // interest retroactively for the skipped gap; it just shortens
+            // how much of the window is left unaccrued.
+            if is_first_disbursement {
+                let grace_ledgers = Self::read_first_payment_grace_ledgers(&env);
+                if grace_ledgers > 0 {
+                    loan.last_interest_ledger =
+                        loan.last_interest_ledger.saturating_add(grace_ledgers);
+
+                    if env
+                        .storage()
+                        .persistent()
+                        .has(&DataKey::LoanSchedule(loan_id.clone()))
+                    {
+                        let mut schedule: RepaymentSchedule = env
+                            .storage()
+                            .persistent()
+                            .get(&DataKey::LoanSchedule(loan_id.clone()))
+                            .unwrap();
+                        schedule.next_due_ledger =
+                            schedule.next_due_ledger.saturating_add(grace_ledgers);
+                        env.storage()
+                            .persistent()
+                            .set(&DataKey::LoanSchedule(loan_id.clone()), &schedule);
+                    }
+                }
+            }
+
             Self::set_loan(&env, &loan_id, &loan);
             Self::add_outstanding_principal(&env, amount);
 
@@ -8782,6 +8840,35 @@ impl LendingPoolContract {
     /// Get the currently configured grace period in ledgers.
     pub fn get_grace_period(env: Env) -> u32 {
         Self::grace_period_ledgers(&env)
+    }
+
+    /// Configure the first-payment interest grace period, in ledgers, counted
+    /// from a loan's first disbursement. No interest accrues on the loan
+    /// during this window, and its first due date shifts back by the same
+    /// amount; the total number of scheduled payments is unaffected. `0`
+    /// disables it (the default). Admin-only.
+    pub fn set_first_payment_grace_ledgers(
+        env: Env,
+        grace_ledgers: u32,
+    ) -> Result<(), PoolError> {
+        let config = Self::read_config(&env)?;
+        Self::authorize_admin_action(&env, &config.admin, "set_first_payment_grace_ledgers");
+
+        env.storage()
+            .instance()
+            .set(&PoolExtKey::FirstPaymentGraceLedgers, &grace_ledgers);
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+
+        emit_event(&env, 1, (symbol_short!("fp_grace"),), grace_ledgers);
+        Ok(())
+    }
+
+    /// Get the currently configured first-payment interest grace period, in
+    /// ledgers.
+    pub fn get_first_payment_grace_ledgers(env: Env) -> u32 {
+        Self::read_first_payment_grace_ledgers(&env)
     }
 
     /// Configure the per-day late-payment penalty rate, in basis points, charged

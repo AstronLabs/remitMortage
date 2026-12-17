@@ -838,6 +838,15 @@ pub enum PoolExtKey {
     /// Ledger timestamp (seconds) of a borrower's most recent rejected or
     /// cancelled loan request. Cleared by `clear_loan_request_cooldown`.
     LastRequestEndedAt(Address),
+    /// Admin-configured grace period, in ledgers, counted from a loan's first
+    /// disbursement, during which no interest accrues. Absent or `0` disables it.
+    FirstPaymentGraceLedgers,
+    /// Secondary price oracle consulted only when `PriceOracle`'s price is stale.
+    /// Absent means no fallback is configured.
+    FallbackPriceOracle,
+    /// Set once the pool has entered retirement mode (see `retire_pool`).
+    /// Absent means the pool is not retiring. A one-way transition.
+    PoolRetired,
 }
 
 /// Borrower risk tier, derived from the anchored verification score. Lower
