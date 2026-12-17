@@ -34,6 +34,7 @@ fn test_storage_keys_do_not_collide() {
         Dispute(id.clone()),
         DisputeVoted(id.clone(), a.clone()),
         BonusPool,
+        MilestoneOrder(id.clone()),
     );
 
     assert_storage_keys("milestone", &[("DataKey", include_str!("types.rs"))], &cases);
