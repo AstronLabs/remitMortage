@@ -27,8 +27,9 @@ import { LiveRegionAnnouncer } from "@/components/LiveRegionAnnouncer";
 import Footer from "@/components/Footer";
 import CommandPalette from "@/components/CommandPalette";
 import DashboardBreadcrumbs from "@/components/DashboardBreadcrumbs";
-import { NextIntlClientProvider } from "next-intl";
 import { getLocale, getMessages } from "next-intl/server";
+import { LocalePreferenceProvider, LocaleAccountSync } from "@/context/LocaleContext";
+import { isLocale, type Locale } from "@/i18n/locales";
 import { THEME_BOOT_SCRIPT } from "./lib/theme-boot";
 import { TEXT_SIZE_BOOT_SCRIPT } from "./lib/text-size-boot";
 import { DirectionProvider } from "@/context/DirectionContext";
@@ -114,7 +115,8 @@ export default async function RootLayout({
 }: Readonly<{
   children: React.ReactNode;
 }>) {
-  const locale = await getLocale();
+  const rawLocale = await getLocale();
+  const locale: Locale = isLocale(rawLocale) ? rawLocale : "en";
   const messages = await getMessages();
   const direction = directionForLocale(locale);
 
@@ -134,7 +136,7 @@ export default async function RootLayout({
       <body className="min-h-screen bg-[#060913] text-slate-100 font-sans antialiased flex flex-col justify-between">
         <SkipToContent />
         <LiveRegionAnnouncer />
-        <NextIntlClientProvider messages={messages} locale={locale}>
+        <LocalePreferenceProvider initialMessages={messages} initialLocale={locale}>
           <DirectionProvider direction={direction}>
           <DemoModeProvider>
           <ImpersonationBanner />
@@ -143,6 +145,7 @@ export default async function RootLayout({
           <ThemeProvider>
           <DataSaverProvider>
             <WalletProvider>
+              <LocaleAccountSync />
               <ContractRegistryProvider>
               <AuthProvider>
               <NotificationProvider>
@@ -173,7 +176,7 @@ export default async function RootLayout({
           </ThemeProvider>
           </DemoModeProvider>
           </DirectionProvider>
-        </NextIntlClientProvider>
+        </LocalePreferenceProvider>
       </body>
     </html>
   );

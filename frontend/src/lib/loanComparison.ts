@@ -67,10 +67,22 @@ export interface ScenarioMetrics {
 /** A scenario's metrics plus how it stacks up against the baseline. */
 export interface ScenarioComparison extends ScenarioMetrics {
   isBaseline: boolean;
+  /** Signed interest-rate difference in basis points vs. baseline. */
+  rateDeltaBps: number;
+  /** Signed term difference in months vs. baseline. */
+  termDeltaMonths: number;
   /** Negative means cheaper than the baseline. */
   monthlyDelta: bigint;
   totalInterestDelta: bigint;
   totalCostDelta: bigint;
+  /** Which headline terms differ from the baseline scenario. */
+  differsFromBaseline: {
+    rate: boolean;
+    term: boolean;
+    monthlyPayment: boolean;
+    totalInterest: boolean;
+    totalCost: boolean;
+  };
   /** Lowest monthly payment in the set (ties all flagged). */
   isLowestMonthly: boolean;
   /** Lowest total interest in the set (ties all flagged). */
@@ -187,15 +199,33 @@ export function compareScenarios(
   const lowestMonthly = minOf(metrics.map((entry) => entry.monthlyPayment));
   const lowestInterest = minOf(metrics.map((entry) => entry.totalInterest));
 
-  return metrics.map((entry) => ({
-    ...entry,
-    isBaseline: entry.scenario.id === baseline.scenario.id,
-    monthlyDelta: entry.monthlyPayment - baseline.monthlyPayment,
-    totalInterestDelta: entry.totalInterest - baseline.totalInterest,
-    totalCostDelta: entry.totalCost - baseline.totalCost,
-    isLowestMonthly: entry.monthlyPayment === lowestMonthly,
-    isLowestInterest: entry.totalInterest === lowestInterest,
-  }));
+  return metrics.map((entry) => {
+    const isBaseline = entry.scenario.id === baseline.scenario.id;
+    const rateDeltaBps = entry.scenario.interestRateBps - baseline.scenario.interestRateBps;
+    const termDeltaMonths = entry.scenario.termMonths - baseline.scenario.termMonths;
+    const monthlyDelta = entry.monthlyPayment - baseline.monthlyPayment;
+    const totalInterestDelta = entry.totalInterest - baseline.totalInterest;
+    const totalCostDelta = entry.totalCost - baseline.totalCost;
+
+    return {
+      ...entry,
+      isBaseline,
+      rateDeltaBps,
+      termDeltaMonths,
+      monthlyDelta,
+      totalInterestDelta,
+      totalCostDelta,
+      differsFromBaseline: {
+        rate: !isBaseline && rateDeltaBps !== 0,
+        term: !isBaseline && termDeltaMonths !== 0,
+        monthlyPayment: !isBaseline && monthlyDelta !== 0n,
+        totalInterest: !isBaseline && totalInterestDelta !== 0n,
+        totalCost: !isBaseline && totalCostDelta !== 0n,
+      },
+      isLowestMonthly: entry.monthlyPayment === lowestMonthly,
+      isLowestInterest: entry.totalInterest === lowestInterest,
+    };
+  });
 }
 
 /** Onboarding wizard fields a selected scenario maps onto. */

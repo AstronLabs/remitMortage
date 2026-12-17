@@ -3,6 +3,7 @@
 
 import { NextRequest, NextResponse } from "next/server";
 import { DEFAULT_TEXT_SIZE, isTextSize, type TextSize } from "@/app/lib/textSize";
+import { isLocale, type Locale } from "@/i18n/locales";
 import {
   globalFlagsFromEventChannels,
   resolveEventChannels,
@@ -42,6 +43,7 @@ type UserSettingsPayload = {
     serviceRegion?: string;
   };
   textSize?: TextSize;
+  locale?: Locale;
 };
 
 const settingsStore = new Map<string, UserSettingsPayload & { updatedAt: string }>();
@@ -100,6 +102,7 @@ export async function GET(request: NextRequest) {
     },
     contractor: { businessName: "", registrationNumber: "", serviceRegion: "" },
     textSize: DEFAULT_TEXT_SIZE,
+    locale: "en" as Locale,
     updatedAt: new Date().toISOString(),
   };
 
@@ -181,32 +184,41 @@ export async function POST(request: NextRequest) {
       );
     }
 
+    if (body.locale !== undefined && (typeof body.locale !== "string" || !isLocale(body.locale))) {
+      return NextResponse.json(
+        { error: "invalid_locale", field: "locale", message: "locale must be one of: en, es, fr" },
+        { status: 400 }
+      );
+    }
+
+    const previous = settingsStore.get(key);
     const savedSettings = {
       profile: {
-        displayName: body.profile?.displayName?.trim() ?? "",
-        email,
-        phone,
+        displayName: body.profile?.displayName?.trim() ?? previous?.profile?.displayName ?? "",
+        email: body.profile?.email !== undefined ? email : (previous?.profile?.email ?? ""),
+        phone: body.profile?.phone !== undefined ? phone : (previous?.profile?.phone ?? ""),
       },
       notifications: {
         ...globalFlags,
-        escrowApproaching: body.notifications?.escrowApproaching ?? true,
-        escrowReached: body.notifications?.escrowReached ?? true,
-        paymentMissed: body.notifications?.paymentMissed ?? true,
-        loanMilestones: body.notifications?.loanMilestones ?? true,
-        loanApproval: body.notifications?.loanApproval ?? true,
-        governanceAlerts: body.notifications?.governanceAlerts ?? true,
-        depositsFrequency: body.notifications?.depositsFrequency ?? "IMMEDIATE",
-        milestonesFrequency: body.notifications?.milestonesFrequency ?? "IMMEDIATE",
-        governanceFrequency: body.notifications?.governanceFrequency ?? "IMMEDIATE",
-        webhookUrl,
+        escrowApproaching: body.notifications?.escrowApproaching ?? previous?.notifications?.escrowApproaching ?? true,
+        escrowReached: body.notifications?.escrowReached ?? previous?.notifications?.escrowReached ?? true,
+        paymentMissed: body.notifications?.paymentMissed ?? previous?.notifications?.paymentMissed ?? true,
+        loanMilestones: body.notifications?.loanMilestones ?? previous?.notifications?.loanMilestones ?? true,
+        loanApproval: body.notifications?.loanApproval ?? previous?.notifications?.loanApproval ?? true,
+        governanceAlerts: body.notifications?.governanceAlerts ?? previous?.notifications?.governanceAlerts ?? true,
+        depositsFrequency: body.notifications?.depositsFrequency ?? previous?.notifications?.depositsFrequency ?? "IMMEDIATE",
+        milestonesFrequency: body.notifications?.milestonesFrequency ?? previous?.notifications?.milestonesFrequency ?? "IMMEDIATE",
+        governanceFrequency: body.notifications?.governanceFrequency ?? previous?.notifications?.governanceFrequency ?? "IMMEDIATE",
+        webhookUrl: body.notifications?.webhookUrl !== undefined ? webhookUrl : (previous?.notifications?.webhookUrl ?? ""),
         eventChannels,
       },
       contractor: {
-        businessName: body.contractor?.businessName?.trim() ?? "",
-        registrationNumber: body.contractor?.registrationNumber?.trim() ?? "",
-        serviceRegion: body.contractor?.serviceRegion?.trim() ?? "",
+        businessName: body.contractor?.businessName?.trim() ?? previous?.contractor?.businessName ?? "",
+        registrationNumber: body.contractor?.registrationNumber?.trim() ?? previous?.contractor?.registrationNumber ?? "",
+        serviceRegion: body.contractor?.serviceRegion?.trim() ?? previous?.contractor?.serviceRegion ?? "",
       },
-      textSize: isTextSize(body.textSize) ? body.textSize : DEFAULT_TEXT_SIZE,
+      textSize: isTextSize(body.textSize) ? body.textSize : (previous?.textSize ?? DEFAULT_TEXT_SIZE),
+      locale: body.locale !== undefined && isLocale(body.locale) ? body.locale : (previous?.locale ?? "en"),
       updatedAt: new Date().toISOString(),
     };
 
