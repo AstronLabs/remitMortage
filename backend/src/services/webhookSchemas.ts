@@ -40,6 +40,23 @@ export interface WebhookJsonSchema extends JsonObject {
   title: string;
 }
 
+/**
+ * Shape of one page's pagination metadata (issue #1100) — present only when
+ * an event's `records` didn't fit in a single delivery.
+ */
+function paginationSchema(): JsonObject {
+  return {
+    type: "object",
+    additionalProperties: false,
+    required: ["eventId", "page", "pageCount"],
+    properties: {
+      eventId: { type: "string", minLength: 1 },
+      page: { type: "integer", minimum: 1 },
+      pageCount: { type: "integer", minimum: 1 },
+    },
+  };
+}
+
 function eventDataSchema(): JsonObject {
   return {
     type: "object",
@@ -50,6 +67,11 @@ function eventDataSchema(): JsonObject {
       borrower: { type: "string", minLength: 1 },
       amount: { type: "string", pattern: "^-?\\d+(?:\\.\\d+)?$" },
       ledger: { type: "integer", minimum: 0 },
+      // Optional: present only for a batch event too large for one delivery
+      // (issue #1100). Not in `required` — every existing event type keeps
+      // validating exactly as before.
+      records: { type: "array" },
+      pagination: paginationSchema(),
     },
   };
 }
@@ -71,7 +93,8 @@ function payloadSchema(version: number, topic: EventTopic): WebhookJsonSchema {
     title: `RemitMortgage webhook payload v${version}: ${topic}`,
     type: "object",
     additionalProperties: false,
-    required: Object.keys(properties),
+    // `data` is always required; `records`/`pagination` inside it are not.
+    required: ["deliveryId", "topic", "timestamp", "data", ...(version >= CURRENT_WEBHOOK_SCHEMA_VERSION ? ["schemaVersion"] : [])],
     properties,
   };
 }
