@@ -43,6 +43,9 @@ mod test_late_fee_cap;
 mod test_yield_mode;
 
 #[cfg(test)]
+mod test_batch_yield_payout;
+
+#[cfg(test)]
 mod test_daily_repayment_cap;
 
 #[cfg(test)]
@@ -125,7 +128,9 @@ mod test_request_cooldown;
 #[cfg(test)]
 mod test_repayment_reference;
 
-pub use crate::errors::{BatchRepayError, LoanAssumptionError, PoolError, RateAdjustmentError};
+pub use crate::errors::{
+    BatchRepayError, BatchYieldPayoutError, LoanAssumptionError, PoolError, RateAdjustmentError,
+};
 use crate::events::emit_event;
 pub use crate::types::{
     AdminActionInfo, BatchDisburseItem, BatchRepayItem, BorrowRateCurve, CreditLine,
@@ -136,7 +141,7 @@ pub use crate::types::{
     PauseGroup, PayoffQuote, PendingCapChange, PendingHaircutChange, PendingRateCurveChange,
     PendingUpgradeRecord, PendingWindDown, PoolConfig, PoolExtKey, PoolHealth, ProofOfReserves,
     RepaymentAssetRecord, RepaymentSchedule, RestructureProposal, RiskTier, ScheduleView, Tranche,
-    TrancheInfo, WindDownStatus, YieldMode,
+    TrancheInfo, WindDownStatus, YieldMode, YieldPayout,
 };
 use soroban_sdk::xdr::ToXdr;
 use soroban_sdk::{
@@ -208,6 +213,11 @@ const DEFAULT_ADMIN_TRANSFER_WINDOW_SECS: u64 = 7 * 24 * 60 * 60;
 /// transaction inside Soroban's per-transaction resource limits.
 const MAX_REPAY_BATCH_SIZE: u32 = 20;
 const MAX_REPAYMENT_REFERENCE_BYTES: u32 = 128;
+
+/// Most addresses a single `batch_pay_yield` call may carry. Each entry reads
+/// and may write the investor record and run a token transfer, so the cap
+/// keeps the transaction inside Soroban's per-transaction resource limits.
+const MAX_YIELD_PAYOUT_BATCH_SIZE: u32 = 50;
 
 /// Oracle prices are fixed-point with 7 decimals (the pool token's own
 /// precision): a price of `ORACLE_PRICE_SCALE` values one unit of collateral
@@ -6799,6 +6809,112 @@ impl LendingPoolContract {
             .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
 
         Ok(pending_yield)
+    }
+
+    /// Pays `investor` their pending yield in cash, mirroring `claim_yield`'s
+    /// accounting and transfer but without requiring that investor's own
+    /// authorization and without erring on nothing-to-pay — used only by
+    /// `batch_pay_yield`, which must skip rather than fail on a zero-yield
+    /// or duplicate address. Returns the amount paid, or `0` if there was
+    /// nothing pending.
+    fn pay_investor_yield_for_batch(env: &Env, investor: &Address, config: &PoolConfig) -> i128 {
+        let mut record = Self::read_investor(env, investor);
+        let compounding = Self::read_yield_mode(env, investor) == YieldMode::Compound;
+        let pending_yield = if compounding {
+            record.accrued_yield
+        } else {
+            Self::calculate_pending_yield(env, &record)
+        };
+        if pending_yield <= 0 {
+            return 0;
+        }
+
+        let spend_accrued = pending_yield.min(record.accrued_yield);
+        record.accrued_yield -= spend_accrued;
+        if !compounding {
+            record.claimed_yield = Self::current_yield_share(env, record.deposited);
+        }
+        Self::set_investor(env, investor, &record);
+
+        let liquidity = Self::read_total_liquidity(env) - pending_yield;
+        env.storage()
+            .instance()
+            .set(&DataKey::TotalLiquidity, &liquidity);
+
+        let token = Self::token_client(env, &config.token);
+        token.transfer(&env.current_contract_address(), investor, &pending_yield);
+
+        Self::touch_investor_activity(env, investor);
+
+        pending_yield
+    }
+
+    /// Pay out accrued yield to many investors in one transaction. Admin-only:
+    /// the pool pays investors on a schedule, so it cannot wait on every
+    /// investor's own signature the way the self-serve `claim_yield` does.
+    ///
+    /// An investor with no pending yield is skipped, not an error for the
+    /// whole batch. A duplicate address within `investors` is paid only
+    /// once — the second occurrence finds nothing left pending (the first
+    /// occurrence already settled it) and is skipped the same way.
+    ///
+    /// # Errors
+    /// * `EmptyBatch` — there are no entries.
+    /// * `BatchTooLarge` — more than `MAX_YIELD_PAYOUT_BATCH_SIZE` entries.
+    pub fn batch_pay_yield(
+        env: Env,
+        investors: Vec<Address>,
+    ) -> Result<Vec<YieldPayout>, BatchYieldPayoutError> {
+        let len = investors.len();
+        if len == 0 {
+            return Err(BatchYieldPayoutError::EmptyBatch);
+        }
+        if len > MAX_YIELD_PAYOUT_BATCH_SIZE {
+            return Err(BatchYieldPayoutError::BatchTooLarge);
+        }
+
+        Self::check_not_paused(&env).map_err(|_| BatchYieldPayoutError::ContractPaused)?;
+        let config =
+            Self::read_config(&env).map_err(|_| BatchYieldPayoutError::NotInitialized)?;
+        Self::authorize_admin_action(&env, &config.admin, "batch_pay_yield");
+
+        let mut results = Vec::new(&env);
+        for i in 0..len {
+            let investor = investors.get_unchecked(i);
+
+            // A duplicate address later in the batch has already had its
+            // yield settled to zero by its first occurrence above, so this
+            // naturally pays zero without any special-casing — but skip the
+            // work (and the zero-amount entry in the result) so the result
+            // list reports each address once.
+            let mut already_seen = false;
+            for j in 0..i {
+                if investors.get_unchecked(j) == investor {
+                    already_seen = true;
+                    break;
+                }
+            }
+            if already_seen {
+                continue;
+            }
+
+            let paid = Self::pay_investor_yield_for_batch(&env, &investor, &config);
+            results.push_back(YieldPayout {
+                investor,
+                amount: paid,
+            });
+        }
+
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+
+        Ok(results)
+    }
+
+    /// The most addresses `batch_pay_yield` accepts in one call.
+    pub fn get_max_yield_payout_batch_size(_env: Env) -> u32 {
+        MAX_YIELD_PAYOUT_BATCH_SIZE
     }
 
     /// Choose what the position does with the yield it earns: `Claim` (pay it

@@ -201,3 +201,19 @@ pub enum RateAdjustmentError {
     /// starting rate than the admin-set lifetime cap allows.
     LifetimeCapExceeded = 6,
 }
+
+/// Errors returned by `batch_pay_yield`. Kept apart from [`PoolError`]
+/// because that enum is at Soroban's 50-variant ceiling.
+#[contracterror]
+#[derive(Copy, Clone, Debug, Eq, PartialEq, PartialOrd, Ord)]
+#[repr(u32)]
+pub enum BatchYieldPayoutError {
+    /// The pool has not been initialized.
+    NotInitialized = 1,
+    /// Yield payouts are paused.
+    ContractPaused = 2,
+    /// The batch has no entries.
+    EmptyBatch = 3,
+    /// The batch has more entries than `MAX_YIELD_PAYOUT_BATCH_SIZE`.
+    BatchTooLarge = 4,
+}
