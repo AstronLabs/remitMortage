@@ -13,6 +13,7 @@
 use crate::storage_key_check::{assert_storage_keys, key_cases};
 use crate::pause_reason::PauseReasonKey;
 use crate::referral::ReferralKey;
+use crate::servicing_transfer::ServicingKey;
 use crate::types::{DataKey, FeatureKey, PauseGroup, Tranche};
 use soroban_sdk::{testutils::Address as _, Address, BytesN, Env, Symbol};
 
@@ -133,6 +134,11 @@ fn test_storage_keys_do_not_collide() {
         ReferralBps,
         Referrer(a.clone()),
     ));
+    cases.extend(key_cases!(&env, ServicingKey;
+        MaxServicingFeeIncreaseBps,
+        Servicer(id.clone()),
+        ServicerFeeBps(id.clone()),
+    ));
 
     let types_src = include_str!("types.rs");
     assert_storage_keys(
@@ -142,6 +148,7 @@ fn test_storage_keys_do_not_collide() {
             ("FeatureKey", types_src),
             ("PauseReasonKey", include_str!("pause_reason.rs")),
             ("ReferralKey", include_str!("referral.rs")),
+            ("ServicingKey", include_str!("servicing_transfer.rs")),
         ],
         &cases,
     );
