@@ -3,6 +3,11 @@
 
 import { AppError } from "../errors/catalog.js";
 import {
+  getRateBuydown,
+  getRemainingSubsidizedDays,
+  recordRateBuydown,
+} from "../services/rateBuydown.js";
+import {
   approveUpcomingPaymentAdjustment,
   clearUpcomingPaymentAdjustment,
   computeScheduledPaymentBreakdown,
@@ -1132,3 +1137,36 @@ loanRouter.post("/:id/next-payment-adjustments", async (req, res) => {
     return res.status(500).json({ error: "failed_to_update_payment_adjustment" });
   }
 });
+
+loanRouter.get("/:id/rate-buydown", (req, res) => {
+  const record = getRateBuydown(req.params.id);
+  if (!record) {
+    return res.status(404).json({ error: "rate_buydown_not_found" });
+  }
+  return res.json({
+    ...record,
+    remainingSubsidizedDays: getRemainingSubsidizedDays(record),
+  });
+});
+
+loanRouter.post("/:id/rate-buydown", (req, res) => {
+  const { funderAddress, contributionAmount, subsidizedDays, startDate, subsidizedRateBps, postSubsidyRateBps } =
+    req.body ?? {};
+  if (!funderAddress || typeof contributionAmount !== "number" || typeof subsidizedDays !== "number") {
+    return res.status(400).json({ error: "invalid_rate_buydown_payload" });
+  }
+  const record = recordRateBuydown({
+    loanId: req.params.id,
+    funderAddress: String(funderAddress),
+    contributionAmount,
+    subsidizedDays,
+    startDate: typeof startDate === "string" ? startDate : new Date().toISOString(),
+    subsidizedRateBps: Number(subsidizedRateBps ?? 0),
+    postSubsidyRateBps: Number(postSubsidyRateBps ?? 0),
+  });
+  return res.status(201).json({
+    ...record,
+    remainingSubsidizedDays: getRemainingSubsidizedDays(record),
+  });
+});
+
