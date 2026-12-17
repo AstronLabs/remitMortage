@@ -189,6 +189,13 @@ function AnnualInterestStatementInner() {
           </div>
         </div>
 
+        <p
+          role="note"
+          className="text-xs text-[var(--text-muted)] border border-[var(--border-color)] rounded-lg px-4 py-2.5 bg-[var(--bg-card)]"
+        >
+          For your personal records only — this annual mortgage interest statement is not an official filed tax form.
+        </p>
+
         {loading && (
           <div className="p-6 bg-[var(--bg-card)] rounded-lg text-sm text-[var(--text-muted)]">
             Loading repayment history{"\u2026"}
