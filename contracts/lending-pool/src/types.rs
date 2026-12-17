@@ -457,6 +457,17 @@ pub struct BatchRepayItem {
     pub amount: i128,
 }
 
+/// One investor's result in a `batch_pay_yield` call.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct YieldPayout {
+    /// The investor paid (or skipped, if `amount` is zero).
+    pub investor: Address,
+    /// The amount transferred to them. Zero means they had no pending yield,
+    /// or this address was a duplicate within the same batch already paid.
+    pub amount: i128,
+}
+
 /// Self-contained representation of a loan moved between compatible pools.
 #[contracttype]
 #[derive(Clone, Debug, PartialEq)]
