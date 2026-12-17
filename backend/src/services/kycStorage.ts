@@ -10,8 +10,10 @@ export interface KycDocumentRecord {
   documentId: string;
   applicantAddress: string;
   documentType: string;
+  manualReviewRequired?: boolean;
   status: KycDocumentStatus;
   scanStatus: "clean";
+  reviewedAt?: string;
   reviewMessage?: string;
   originalName: string;
   mimeType: string;
@@ -30,6 +32,7 @@ export interface ApplicantKycDocument {
   originalName: string;
   mimeType: string;
   uploadedAt: string;
+  reviewedAt?: string;
   reviewMessage?: string;
 }
 
@@ -54,6 +57,14 @@ function recordPath(documentId: string): string {
   return path.join(getStorageDir(), `${documentId}.json`);
 }
 
+// Readers scanning the rejection history must never see a half-written decision.
+async function saveRecord(record: KycDocumentRecord) {
+  const destination = recordPath(record.documentId);
+  const temporary = destination + "." + crypto.randomUUID() + ".tmp";
+  await fs.writeFile(temporary, JSON.stringify(record), { mode: 0o600 });
+  await fs.rename(temporary, destination);
+}
+
 export async function storeEncryptedDocument(
   applicantAddress: string,
   documentType: string,
@@ -62,18 +73,33 @@ export async function storeEncryptedDocument(
   envelope: EnvelopeEncryptedPayload
 ): Promise<KycDocumentRecord> {
   await ensureStorageDir();
+  const cap = Number(process.env.KYC_RESUBMISSION_CAP ?? 3);
+  if (!Number.isSafeInteger(cap) || cap < 1) throw new Error("Invalid KYC_RESUBMISSION_CAP");
+  const history = (await listApplicantDocuments(applicantAddress))
+    .filter(doc => doc.documentType === documentType)
+    .sort((a, b) => (b.reviewedAt ?? b.uploadedAt).localeCompare(a.reviewedAt ?? a.uploadedAt));
+  let rejected = 0;
+  for (const doc of history) {
+    if (doc.status === "Accepted") break;
+    if (doc.status === "Rejected") rejected++;
+  }
+  const escalate = rejected >= cap;
   const record: KycDocumentRecord = {
     documentId: crypto.randomUUID(),
     applicantAddress,
     documentType,
-    status: "Uploaded",
+    status: escalate ? "Under Review" : "Uploaded",
+    ...(escalate && {
+      manualReviewRequired: true,
+      reviewMessage: "Your document has moved to manual review. No further upload is needed.",
+    }),
     scanStatus: "clean",
     originalName,
     mimeType,
     uploadedAt: new Date().toISOString(),
     envelope,
   };
-  await fs.writeFile(recordPath(record.documentId), JSON.stringify(record), "utf8");
+  await saveRecord(record);
   return record;
 }
 
@@ -103,10 +129,12 @@ export async function listApplicantDocuments(
         originalName: record.originalName,
         mimeType: record.mimeType,
         uploadedAt: record.uploadedAt,
+        ...(record.reviewedAt ? { reviewedAt: record.reviewedAt } : {}),
         ...(record.reviewMessage ? { reviewMessage: record.reviewMessage } : {}),
       } satisfies ApplicantKycDocument;
-    } catch {
-      return null;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+      throw error;
     }
   }));
   return records.filter((record): record is ApplicantKycDocument => record !== null);
@@ -116,16 +144,21 @@ export async function listApplicantDocuments(
 export async function updateDocumentReview(
   documentId: string,
   status: KycDocumentStatus,
-  reviewMessage?: string
+  reviewMessage?: string,
+  reviewer: "automated" | "staff" = "automated"
 ): Promise<ApplicantKycDocument | null> {
   const record = await getEncryptedDocument(documentId);
   if (!record) return null;
+  if (record.manualReviewRequired && reviewer !== "staff") {
+    throw new Error("Staff review required");
+  }
   const updated: KycDocumentRecord & { reviewMessage?: string } = {
     ...record,
     status,
+    reviewedAt: new Date().toISOString(),
     ...(reviewMessage ? { reviewMessage } : { reviewMessage: undefined }),
   };
-  await fs.writeFile(recordPath(documentId), JSON.stringify(updated), "utf8");
+  await saveRecord(updated);
   const { envelope: _envelope, ...safeRecord } = updated;
   return safeRecord;
 }

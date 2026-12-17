@@ -95,6 +95,37 @@ describe("ErrorSummary", () => {
     expect(onFieldSelect).toHaveBeenCalledWith("email");
   });
 
+  it("moves keyboard focus to the real field a summary link points at (#1214)", () => {
+    // Mirrors the pattern a real form uses: onFieldSelect looks the field up
+    // by id and focuses it, same as OnboardingWizard's focusErrorField does.
+    const onFieldSelect = jest.fn((name: keyof FormValues & string) => {
+      document.getElementById(name)?.focus();
+    });
+
+    render(
+      <>
+        <ErrorSummary
+          errors={errors({
+            email: { type: "required", message: "Enter an email address" },
+            age: { type: "min", message: "Must be at least 18" },
+          })}
+          labels={labels}
+          announcementKey={0}
+          onFieldSelect={onFieldSelect}
+        />
+        <input id="email" aria-label="Email" />
+        <input id="age" aria-label="Age" />
+      </>
+    );
+
+    screen.getByRole("link", { name: "Age: Must be at least 18" }).click();
+    expect(onFieldSelect).toHaveBeenCalledWith("age");
+    expect(screen.getByRole("textbox", { name: "Age" })).toHaveFocus();
+
+    screen.getByRole("link", { name: "Email address: Enter an email address" }).click();
+    expect(screen.getByRole("textbox", { name: "Email" })).toHaveFocus();
+  });
+
   it("renders no summary when there are no errors", () => {
     render(
       <ErrorSummary

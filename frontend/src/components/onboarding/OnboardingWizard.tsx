@@ -10,6 +10,7 @@ import { getOnboardingStore, useOnboardingState } from "@/hooks/useOnboardingSta
 import { useFormAutosave } from "@/hooks/useFormAutosave";
 import { useUnsavedChangesGuard } from "@/hooks/useUnsavedChangesGuard";
 import UnsavedChangesDialog from "@/components/forms/UnsavedChangesDialog";
+import ErrorSummary from "@/components/forms/ErrorSummary";
 import { onboardingSchema, STEP_FIELDS, type OnboardingFormValues } from "@/lib/onboardingSchema";
 import ProgressStepper from "./ProgressStepper";
 import ApplicationResumeBanner from "./ApplicationResumeBanner";
@@ -803,6 +804,12 @@ export default function OnboardingWizard() {
         Step {step} of {STEPS.length}
         {progressSync.lastSavedAt ? " · Progress saved to your account" : ""}
       </p>
+      <ErrorSummary
+        errors={errors}
+        labels={FIELD_LABELS}
+        announcementKey={errorAnnouncementKey}
+        onFieldSelect={handleErrorFieldSelect}
+      />
       <div>{renderStepContent()}</div>
       <div className="flex justify-between border-t border-slate-800/80 pt-5">
         <button

@@ -51,6 +51,18 @@ mod test_late_fee_cap;
 mod test_yield_mode;
 
 #[cfg(test)]
+mod test_batch_yield_payout;
+
+#[cfg(test)]
+mod test_first_payment_grace_period;
+
+#[cfg(test)]
+mod test_fallback_price_oracle;
+
+#[cfg(test)]
+mod test_pool_retirement;
+
+#[cfg(test)]
 mod test_daily_repayment_cap;
 
 #[cfg(test)]
@@ -229,6 +241,11 @@ const DEFAULT_ADMIN_TRANSFER_WINDOW_SECS: u64 = 7 * 24 * 60 * 60;
 /// transaction inside Soroban's per-transaction resource limits.
 const MAX_REPAY_BATCH_SIZE: u32 = 20;
 const MAX_REPAYMENT_REFERENCE_BYTES: u32 = 128;
+
+/// Most addresses a single `batch_pay_yield` call may carry. Each entry reads
+/// and may write the investor record and run a token transfer, so the cap
+/// keeps the transaction inside Soroban's per-transaction resource limits.
+const MAX_YIELD_PAYOUT_BATCH_SIZE: u32 = 50;
 
 /// Oracle prices are fixed-point with 7 decimals (the pool token's own
 /// precision): a price of `ORACLE_PRICE_SCALE` values one unit of collateral
@@ -1517,6 +1534,27 @@ impl LendingPoolContract {
         }
     }
 
+    /// Rejects new deposits and new loan originations once the pool has
+    /// entered retirement (see `retire_pool`). Reuses `ContractPaused` —
+    /// `PoolError` is at Soroban's 50-variant ceiling, so retirement is
+    /// distinguished from an actual pause only by calling `is_pool_retired`.
+    /// Unlike a pause, retirement never blocks repayments, withdrawals, or
+    /// yield claims — those functions do not call this check.
+    fn check_not_retired(env: &Env) -> Result<(), PoolError> {
+        if Self::is_pool_retired_internal(env) {
+            Err(PoolError::ContractPaused)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn is_pool_retired_internal(env: &Env) -> bool {
+        env.storage()
+            .instance()
+            .get(&PoolExtKey::PoolRetired)
+            .unwrap_or(false)
+    }
+
     /// Rejects the call when the global pause or the pause flag for `group`
     /// is set. The global pause always wins, whatever the granular flags say.
     fn check_function_not_paused(env: &Env, group: PauseGroup) -> Result<(), PoolError> {
@@ -1667,6 +1705,15 @@ impl LendingPoolContract {
             .instance()
             .get(&DataKey::GracePeriodLedgers)
             .unwrap_or(GRACE_PERIOD_LEDGERS)
+    }
+
+    /// The configured first-payment interest grace period (in ledgers),
+    /// counted from a loan's first disbursement. Absent or `0` means none.
+    fn read_first_payment_grace_ledgers(env: &Env) -> u32 {
+        env.storage()
+            .instance()
+            .get(&PoolExtKey::FirstPaymentGraceLedgers)
+            .unwrap_or(0)
     }
 
     /// The configured per-day late-payment penalty rate (in basis points),
@@ -2704,6 +2751,7 @@ impl LendingPoolContract {
         first_loss_cap_bps: Option<u32>,
     ) -> Result<(), PoolError> {
         Self::check_function_not_paused(&env, PauseGroup::Deposits)?;
+        Self::check_not_retired(&env)?;
         Self::check_whitelist(&env, &investor)?;
         investor.require_auth();
         let first = cooling_off::is_first_deposit(&env, &investor);
@@ -3385,6 +3433,7 @@ impl LendingPoolContract {
         escrow_origin: Option<Address>,
         term_months: u32,
     ) -> Result<(), PoolError> {
+        Self::check_not_retired(env)?;
         Self::validate_positive_amount(principal)?;
         if term_months == 0 {
             return Err(PoolError::InvalidAmount);
@@ -3638,24 +3687,53 @@ impl LendingPoolContract {
         Ok(())
     }
 
-    /// The price oracle's value for `amount` units of collateral, in
-    /// pool-token units.
-    ///
-    /// Reads the oracle's `get_price` through `try_invoke_contract`, so the
-    /// oracle's own guards apply as they stand: an oracle with aggregation
+    /// Calls `get_price` on `oracle` through `try_invoke_contract` and
+    /// returns it only if the call succeeded and the price is positive. An
+    /// oracle's own guards apply as they stand: one with aggregation
     /// configured refuses to price when too few fresh reports remain (its
     /// staleness window), and one that has never been given a price fails
-    /// outright. Any such failure, a missing oracle, or a non-positive price
-    /// or value comes back as `None` — the pool never guesses a value.
-    fn oracle_value_for_amount(env: &Env, amount: i128) -> Option<i128> {
-        let oracle: Address = env.storage().instance().get(&PoolExtKey::PriceOracle)?;
-        let price = match env.try_invoke_contract::<i128, soroban_sdk::Error>(
-            &oracle,
+    /// outright. Any such failure or a non-positive price comes back as
+    /// `None` here — "not fresh," whether that's staleness, a halt, or no
+    /// price at all.
+    fn fresh_price_from(env: &Env, oracle: &Address) -> Option<i128> {
+        match env.try_invoke_contract::<i128, soroban_sdk::Error>(
+            oracle,
             &Symbol::new(env, "get_price"),
             Vec::new(env),
         ) {
-            Ok(Ok(price)) if price > 0 => price,
-            _ => return None,
+            Ok(Ok(price)) if price > 0 => Some(price),
+            _ => None,
+        }
+    }
+
+    /// The collateral value the price oracle puts on `loan_id`'s collateral,
+    /// in pool-token units.
+    ///
+    /// Tries the primary oracle first; if its price is not fresh, falls back
+    /// to the secondary oracle (if one is configured) and requires its price
+    /// to be fresh too. A missing oracle, a non-positive price or value, or
+    /// both sources failing comes back as `None` — the pool never guesses a
+    /// value, and a read is blocked rather than silently approved when
+    /// neither source has a usable price.
+    fn collateral_value_from_oracle(
+        env: &Env,
+        loan_id: &BytesN<32>,
+        loan: &LoanRecord,
+    ) -> Option<i128> {
+        let oracle: Address = env.storage().instance().get(&PoolExtKey::PriceOracle)?;
+        let price = match Self::fresh_price_from(env, &oracle) {
+            Some(price) => price,
+            None => {
+                // The primary is stale (or unset's handled above, missing
+                // entirely, or halted). Fall back to the secondary only if
+                // one is configured and its own price is fresh; otherwise
+                // the read stays blocked, never silently approved.
+                let fallback: Address =
+                    env.storage().instance().get(&PoolExtKey::FallbackPriceOracle)?;
+                let price = Self::fresh_price_from(env, &fallback)?;
+                emit_event(env, 1, (symbol_short!("oracle_fb"),), fallback);
+                price
+            }
         };
         let value = amount.checked_mul(price)? / ORACLE_PRICE_SCALE;
         if value > 0 {
@@ -4659,9 +4737,55 @@ impl LendingPoolContract {
             }
 
             // Accrue compound interest on existing outstanding debt, then add disbursed amount.
+            let is_first_disbursement = loan.disbursed == 0;
             Self::accrue_interest(&env, &mut loan);
             loan.disbursed += amount;
             loan.outstanding_debt = loan.outstanding_debt.saturating_add(amount);
+
+            // A configured first-payment grace period is counted from this,
+            // the loan's first disbursement. Pushing `last_interest_ledger`
+            // forward past the grace deadline makes `accrue_interest` skip
+            // accrual (it only ages the debt for ledgers already elapsed
+            // since that field) until the deadline passes, after which
+            // accrual resumes normally from zero elapsed — exactly "no
+            // interest during the grace window, normal accrual after."
+            // Shifting the schedule's `next_due_ledger` the same amount
+            // delays the first payment without changing how many payments
+            // the schedule has.
+            //
+            // Note: `accrue_interest`'s own early-return branch resets
+            // `last_interest_ledger` to the current ledger whenever it is
+            // called while `current <= last_interest_ledger` — so a second
+            // disbursement (or any other call that accrues) during the grace
+            // window ends the grace early, at that call's ledger, rather
+            // than at the originally configured deadline. It never accrues
+            // interest retroactively for the skipped gap; it just shortens
+            // how much of the window is left unaccrued.
+            if is_first_disbursement {
+                let grace_ledgers = Self::read_first_payment_grace_ledgers(&env);
+                if grace_ledgers > 0 {
+                    loan.last_interest_ledger =
+                        loan.last_interest_ledger.saturating_add(grace_ledgers);
+
+                    if env
+                        .storage()
+                        .persistent()
+                        .has(&DataKey::LoanSchedule(loan_id.clone()))
+                    {
+                        let mut schedule: RepaymentSchedule = env
+                            .storage()
+                            .persistent()
+                            .get(&DataKey::LoanSchedule(loan_id.clone()))
+                            .unwrap();
+                        schedule.next_due_ledger =
+                            schedule.next_due_ledger.saturating_add(grace_ledgers);
+                        env.storage()
+                            .persistent()
+                            .set(&DataKey::LoanSchedule(loan_id.clone()), &schedule);
+                    }
+                }
+            }
+
             Self::set_loan(&env, &loan_id, &loan);
             Self::add_outstanding_principal(&env, amount);
 
@@ -5464,6 +5588,7 @@ impl LendingPoolContract {
             loan.outstanding_debt = loan.outstanding_debt.saturating_sub(amount);
         }
 
+        // Partial payment rules: backend/docs/partial-payments.md
         // ── Yield Distribution Waterfall ──────────────────────────────
         // Determine how much of this repayment is interest (vs principal recovery).
         // Interest is distributed pro-rata across the repayment.
@@ -7183,6 +7308,112 @@ impl LendingPoolContract {
         Ok(pending_yield)
     }
 
+    /// Pays `investor` their pending yield in cash, mirroring `claim_yield`'s
+    /// accounting and transfer but without requiring that investor's own
+    /// authorization and without erring on nothing-to-pay — used only by
+    /// `batch_pay_yield`, which must skip rather than fail on a zero-yield
+    /// or duplicate address. Returns the amount paid, or `0` if there was
+    /// nothing pending.
+    fn pay_investor_yield_for_batch(env: &Env, investor: &Address, config: &PoolConfig) -> i128 {
+        let mut record = Self::read_investor(env, investor);
+        let compounding = Self::read_yield_mode(env, investor) == YieldMode::Compound;
+        let pending_yield = if compounding {
+            record.accrued_yield
+        } else {
+            Self::calculate_pending_yield(env, &record)
+        };
+        if pending_yield <= 0 {
+            return 0;
+        }
+
+        let spend_accrued = pending_yield.min(record.accrued_yield);
+        record.accrued_yield -= spend_accrued;
+        if !compounding {
+            record.claimed_yield = Self::current_yield_share(env, record.deposited);
+        }
+        Self::set_investor(env, investor, &record);
+
+        let liquidity = Self::read_total_liquidity(env) - pending_yield;
+        env.storage()
+            .instance()
+            .set(&DataKey::TotalLiquidity, &liquidity);
+
+        let token = Self::token_client(env, &config.token);
+        token.transfer(&env.current_contract_address(), investor, &pending_yield);
+
+        Self::touch_investor_activity(env, investor);
+
+        pending_yield
+    }
+
+    /// Pay out accrued yield to many investors in one transaction. Admin-only:
+    /// the pool pays investors on a schedule, so it cannot wait on every
+    /// investor's own signature the way the self-serve `claim_yield` does.
+    ///
+    /// An investor with no pending yield is skipped, not an error for the
+    /// whole batch. A duplicate address within `investors` is paid only
+    /// once — the second occurrence finds nothing left pending (the first
+    /// occurrence already settled it) and is skipped the same way.
+    ///
+    /// # Errors
+    /// * `EmptyBatch` — there are no entries.
+    /// * `BatchTooLarge` — more than `MAX_YIELD_PAYOUT_BATCH_SIZE` entries.
+    pub fn batch_pay_yield(
+        env: Env,
+        investors: Vec<Address>,
+    ) -> Result<Vec<YieldPayout>, BatchYieldPayoutError> {
+        let len = investors.len();
+        if len == 0 {
+            return Err(BatchYieldPayoutError::EmptyBatch);
+        }
+        if len > MAX_YIELD_PAYOUT_BATCH_SIZE {
+            return Err(BatchYieldPayoutError::BatchTooLarge);
+        }
+
+        Self::check_not_paused(&env).map_err(|_| BatchYieldPayoutError::ContractPaused)?;
+        let config =
+            Self::read_config(&env).map_err(|_| BatchYieldPayoutError::NotInitialized)?;
+        Self::authorize_admin_action(&env, &config.admin, "batch_pay_yield");
+
+        let mut results = Vec::new(&env);
+        for i in 0..len {
+            let investor = investors.get_unchecked(i);
+
+            // A duplicate address later in the batch has already had its
+            // yield settled to zero by its first occurrence above, so this
+            // naturally pays zero without any special-casing — but skip the
+            // work (and the zero-amount entry in the result) so the result
+            // list reports each address once.
+            let mut already_seen = false;
+            for j in 0..i {
+                if investors.get_unchecked(j) == investor {
+                    already_seen = true;
+                    break;
+                }
+            }
+            if already_seen {
+                continue;
+            }
+
+            let paid = Self::pay_investor_yield_for_batch(&env, &investor, &config);
+            results.push_back(YieldPayout {
+                investor,
+                amount: paid,
+            });
+        }
+
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+
+        Ok(results)
+    }
+
+    /// The most addresses `batch_pay_yield` accepts in one call.
+    pub fn get_max_yield_payout_batch_size(_env: Env) -> u32 {
+        MAX_YIELD_PAYOUT_BATCH_SIZE
+    }
+
     /// Choose what the position does with the yield it earns: `Claim` (pay it
     /// out via `claim_yield`, the default) or `Compound` (add it to principal
     /// in the same tranche via `compound_yield`).
@@ -8092,6 +8323,39 @@ impl LendingPoolContract {
         emit_event(&env, 1, (Symbol::new(&env, "pool_unpaused"),),
             (config.admin, env.ledger().sequence()),);
         Ok(())
+    }
+
+    /// Put the pool into orderly retirement. Admin-only, and a one-way
+    /// transition — there is no `unretire`, matching its intended use as a
+    /// deliberate wind-down rather than a temporary measure like `pause`.
+    ///
+    /// Once retired, `deposit`/`deposit_with_cap` and every `request_loan*`
+    /// entry point are rejected (via `check_not_retired`, called from their
+    /// shared implementations so none can be bypassed). Repayments,
+    /// withdrawals and yield claims on existing positions are untouched —
+    /// those functions never call `check_not_retired` — so investors and
+    /// borrowers can keep winding their own positions down normally.
+    ///
+    /// Idempotent: calling this again once already retired is a no-op and
+    /// does not re-emit the event.
+    pub fn retire_pool(env: Env) -> Result<(), PoolError> {
+        let config = Self::read_config(&env)?;
+        Self::authorize_admin_action(&env, &config.admin, "retire_pool");
+        if Self::is_pool_retired_internal(&env) {
+            return Ok(());
+        }
+        env.storage().instance().set(&PoolExtKey::PoolRetired, &true);
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+        emit_event(&env, 1, (Symbol::new(&env, "pool_retired"),),
+            (config.admin, env.ledger().sequence()),);
+        Ok(())
+    }
+
+    /// Returns whether the pool has entered retirement (see `retire_pool`).
+    pub fn is_pool_retired(env: Env) -> bool {
+        Self::is_pool_retired_internal(&env)
     }
 
     /// Pause or unpause a single function group. Admin-only.
@@ -9223,6 +9487,35 @@ impl LendingPoolContract {
     /// Get the currently configured grace period in ledgers.
     pub fn get_grace_period(env: Env) -> u32 {
         Self::grace_period_ledgers(&env)
+    }
+
+    /// Configure the first-payment interest grace period, in ledgers, counted
+    /// from a loan's first disbursement. No interest accrues on the loan
+    /// during this window, and its first due date shifts back by the same
+    /// amount; the total number of scheduled payments is unaffected. `0`
+    /// disables it (the default). Admin-only.
+    pub fn set_first_payment_grace_ledgers(
+        env: Env,
+        grace_ledgers: u32,
+    ) -> Result<(), PoolError> {
+        let config = Self::read_config(&env)?;
+        Self::authorize_admin_action(&env, &config.admin, "set_first_payment_grace_ledgers");
+
+        env.storage()
+            .instance()
+            .set(&PoolExtKey::FirstPaymentGraceLedgers, &grace_ledgers);
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+
+        emit_event(&env, 1, (symbol_short!("fp_grace"),), grace_ledgers);
+        Ok(())
+    }
+
+    /// Get the currently configured first-payment interest grace period, in
+    /// ledgers.
+    pub fn get_first_payment_grace_ledgers(env: Env) -> u32 {
+        Self::read_first_payment_grace_ledgers(&env)
     }
 
     /// Configure the per-day late-payment penalty rate, in basis points, charged
