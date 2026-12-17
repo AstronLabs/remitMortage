@@ -17,6 +17,7 @@ mod amount_validation;
 mod errors;
 mod events;
 mod cooling_off;
+mod early_exit_fee;
 mod hardship_extension;
 mod liquidity_reserve;
 mod pause_reason;
@@ -173,6 +174,9 @@ mod test_referral;
 #[cfg(test)]
 mod test_servicing_transfer;
 
+#[cfg(test)]
+mod test_early_exit_fee;
+
 pub use crate::errors::{
     BatchRepayError, BatchYieldPayoutError, LoanAssumptionError, PoolError, RateAdjustmentError,
     WithdrawalQueueError,
@@ -277,7 +281,7 @@ const DEFAULT_OVERDUE_LEDGERS: u32 = 3 * LEDGERS_PER_MONTH; // ~90 days past due
 /// Basis points scale (10000 = 100%).
 const BPS_SCALE: u32 = 10_000;
 
-fn round_up_div(numerator: i128, denominator: i128) -> i128 {
+pub(crate) fn round_up_div(numerator: i128, denominator: i128) -> i128 {
     let quotient = numerator / denominator;
     if numerator % denominator > 0 {
         quotient.saturating_add(1)
@@ -2863,6 +2867,9 @@ impl LendingPoolContract {
             let total_dep = Self::read_total_deposited(&env) + amount;
             Self::set_total_deposited(&env, total_dep);
             Self::refresh_utilization_auto_pause(&env);
+
+            // Track this deposit's commitment period for the early-exit fee.
+            early_exit_fee::record_deposit(&env, &investor, amount);
 
             // Track this deposit's independent withdrawal grace window when enabled.
             let grace_ledgers = Self::read_withdrawal_grace_ledgers(&env);
@@ -7073,7 +7080,13 @@ impl LendingPoolContract {
                 base_fee_bps
             };
             let fee_amount = Self::calculate_fee_amount(amount, fee_bps);
-            let net_amount = amount - fee_amount;
+            // Early-exit fee: charged only on the slice of `amount` that must
+            // come from deposits still inside the commitment period. It is
+            // not transferred out, so it stays in pool liquidity.
+            let early_portion =
+                early_exit_fee::early_portion(&env, &investor, record.deposited, amount);
+            let early_exit_fee_amount = early_exit_fee::fee_for(&env, early_portion);
+            let net_amount = amount - fee_amount - early_exit_fee_amount;
 
             // Ensure net amount is positive
             if net_amount <= 0 {
@@ -7095,6 +7108,8 @@ impl LendingPoolContract {
 
             record.deposited -= amount;
             Self::set_investor(&env, &investor, &record);
+            early_exit_fee::consume(&env, &investor, early_portion);
+            early_exit_fee::record_fee(&env, &investor, early_portion, early_exit_fee_amount);
 
             // Update pool liquidity: reduce by net amount (fee stays in pool temporarily)
             let new_liquidity = liquidity - net_amount;

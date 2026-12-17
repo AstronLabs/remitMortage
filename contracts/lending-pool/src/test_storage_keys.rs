@@ -12,6 +12,7 @@
 
 use crate::storage_key_check::{assert_storage_keys, key_cases};
 use crate::cooling_off::CoolingOffKey;
+use crate::early_exit_fee::EarlyExitKey;
 use crate::hardship_extension::HardshipExtensionKey;
 use crate::liquidity_reserve::ReserveKey;
 use crate::pause_reason::PauseReasonKey;
@@ -148,6 +149,12 @@ fn test_storage_keys_do_not_collide() {
         Servicer(id.clone()),
         ServicerFeeBps(id.clone()),
     ));
+    cases.extend(key_cases!(&env, EarlyExitKey;
+        MinCommitmentLedgers,
+        EarlyExitFeeBps,
+        CommitmentLots(a.clone()),
+        TotalEarlyExitFees,
+    ));
     cases.extend(key_cases!(&env, HardshipExtensionKey;
         Used(id.clone()),
         HardshipApproved(id.clone()),
@@ -165,6 +172,7 @@ fn test_storage_keys_do_not_collide() {
             ("ReferralKey", include_str!("referral.rs")),
             ("ServicingKey", include_str!("servicing_transfer.rs")),
             ("HardshipExtensionKey", include_str!("hardship_extension.rs")),
+            ("EarlyExitKey", include_str!("early_exit_fee.rs")),
         ],
         &cases,
     );
