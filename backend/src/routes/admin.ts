@@ -541,3 +541,8 @@ adminRouter.post("/scoring/models", requireAdmin, async (req: AuthenticatedReque
     return res.status(500).json({ error: "failed_to_update_scoring_models" });
   }
 });
+
+adminRouter.get("/jobs/health", (_req, res) => {
+  const { getJobHealthDashboard } = require("../services/scheduledJobHealth.js");
+  return res.json(getJobHealthDashboard());
+});
