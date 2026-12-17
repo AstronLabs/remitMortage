@@ -9,6 +9,14 @@ import {
   type WalletProviderId,
 } from "../context/WalletContext";
 import CopyValueButton from "./CopyValueButton";
+import { useOptionalLocalePreference } from "../context/localePreferenceStore";
+import { locales, type Locale } from "../i18n/locales";
+
+const LANGUAGE_LABELS: Record<Locale, string> = {
+  en: "English",
+  es: "Español",
+  fr: "Français",
+};
 
 const ALL_PROVIDERS: WalletProviderId[] = ["stellar", "ledger", "evm", "solana"];
 
@@ -44,6 +52,17 @@ export default function WalletAccountMenu({
 }: WalletAccountMenuProps) {
   const connected = new Set(connectedWallets.map((wallet) => wallet.provider));
   const available = ALL_PROVIDERS.filter((provider) => !connected.has(provider) && connectors[provider]);
+  const localePreference = useOptionalLocalePreference();
+  const currentLocale: Locale = localePreference?.locale ?? "en";
+
+  const handleLocaleChange = (nextLocale: Locale) => {
+    if (localePreference) {
+      void localePreference.setLocale(nextLocale);
+    } else if (typeof document !== "undefined") {
+      document.documentElement.lang = nextLocale;
+      document.cookie = `NEXT_LOCALE=${nextLocale};path=/;max-age=31536000;samesite=lax`;
+    }
+  };
 
   return (
     <div id={id} data-testid="wallet-account-menu" className="space-y-3 text-xs">
@@ -129,6 +148,26 @@ export default function WalletAccountMenu({
           </div>
         </div>
       )}
+      <div className="border-t border-slate-800 pt-2.5" data-testid="account-language-switcher">
+        <label className="block space-y-1.5">
+          <span className="block text-[11px] font-semibold uppercase tracking-wider text-slate-500">
+            Language
+          </span>
+          <select
+            aria-label="Account language"
+            value={currentLocale}
+            disabled={localePreference?.isSyncing ?? false}
+            onChange={(event) => handleLocaleChange(event.target.value as Locale)}
+            className="w-full rounded-md border border-slate-700 bg-slate-900/80 px-2 py-1.5 text-xs text-slate-100 focus:border-cyan-400 focus:outline-none"
+          >
+            {locales.map((code) => (
+              <option key={code} value={code}>
+                {LANGUAGE_LABELS[code]}
+              </option>
+            ))}
+          </select>
+        </label>
+      </div>
     </div>
   );
 }
