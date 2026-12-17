@@ -49,6 +49,9 @@ mod test_batch_yield_payout;
 mod test_first_payment_grace_period;
 
 #[cfg(test)]
+mod test_fallback_price_oracle;
+
+#[cfg(test)]
 mod test_daily_repayment_cap;
 
 #[cfg(test)]
@@ -3632,28 +3635,53 @@ impl LendingPoolContract {
         Ok(())
     }
 
+    /// Calls `get_price` on `oracle` through `try_invoke_contract` and
+    /// returns it only if the call succeeded and the price is positive. An
+    /// oracle's own guards apply as they stand: one with aggregation
+    /// configured refuses to price when too few fresh reports remain (its
+    /// staleness window), and one that has never been given a price fails
+    /// outright. Any such failure or a non-positive price comes back as
+    /// `None` here — "not fresh," whether that's staleness, a halt, or no
+    /// price at all.
+    fn fresh_price_from(env: &Env, oracle: &Address) -> Option<i128> {
+        match env.try_invoke_contract::<i128, soroban_sdk::Error>(
+            oracle,
+            &Symbol::new(env, "get_price"),
+            Vec::new(env),
+        ) {
+            Ok(Ok(price)) if price > 0 => Some(price),
+            _ => None,
+        }
+    }
+
     /// The collateral value the price oracle puts on `loan_id`'s collateral,
     /// in pool-token units.
     ///
-    /// Reads the oracle's `get_price` through `try_invoke_contract`, so the
-    /// oracle's own guards apply as they stand: an oracle with aggregation
-    /// configured refuses to price when too few fresh reports remain (its
-    /// staleness window), and one that has never been given a price fails
-    /// outright. Any such failure, a missing oracle, or a non-positive price
-    /// or value comes back as `None` — the pool never guesses a value.
+    /// Tries the primary oracle first; if its price is not fresh, falls back
+    /// to the secondary oracle (if one is configured) and requires its price
+    /// to be fresh too. A missing oracle, a non-positive price or value, or
+    /// both sources failing comes back as `None` — the pool never guesses a
+    /// value, and a read is blocked rather than silently approved when
+    /// neither source has a usable price.
     fn collateral_value_from_oracle(
         env: &Env,
         loan_id: &BytesN<32>,
         loan: &LoanRecord,
     ) -> Option<i128> {
         let oracle: Address = env.storage().instance().get(&PoolExtKey::PriceOracle)?;
-        let price = match env.try_invoke_contract::<i128, soroban_sdk::Error>(
-            &oracle,
-            &Symbol::new(env, "get_price"),
-            Vec::new(env),
-        ) {
-            Ok(Ok(price)) if price > 0 => price,
-            _ => return None,
+        let price = match Self::fresh_price_from(env, &oracle) {
+            Some(price) => price,
+            None => {
+                // The primary is stale (or unset's handled above, missing
+                // entirely, or halted). Fall back to the secondary only if
+                // one is configured and its own price is fresh; otherwise
+                // the read stays blocked, never silently approved.
+                let fallback: Address =
+                    env.storage().instance().get(&PoolExtKey::FallbackPriceOracle)?;
+                let price = Self::fresh_price_from(env, &fallback)?;
+                emit_event(env, 1, (symbol_short!("oracle_fb"),), fallback);
+                price
+            }
         };
         let collateral = Self::get_or_default_loan_collateral(env, loan_id, loan);
         let value = collateral
@@ -3760,6 +3788,29 @@ impl LendingPoolContract {
     /// The price oracle used for the loan-to-value limit, if one is set.
     pub fn get_price_oracle(env: Env) -> Option<Address> {
         env.storage().instance().get(&PoolExtKey::PriceOracle)
+    }
+
+    /// Set a secondary price oracle consulted only when the primary
+    /// (`PriceOracle`)'s price is stale. Must expose the same
+    /// `get_price() -> i128` interface. Admin-only.
+    pub fn set_fallback_price_oracle(env: Env, oracle: Address) -> Result<(), PoolError> {
+        let config = Self::read_config(&env)?;
+        Self::authorize_admin_action(&env, &config.admin, "set_fallback_price_oracle");
+        env.storage()
+            .instance()
+            .set(&PoolExtKey::FallbackPriceOracle, &oracle);
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+        emit_event(&env, 1, (Symbol::new(&env, "fb_oracle_set"),), oracle);
+        Ok(())
+    }
+
+    /// The fallback price oracle, if one is set.
+    pub fn get_fallback_price_oracle(env: Env) -> Option<Address> {
+        env.storage()
+            .instance()
+            .get(&PoolExtKey::FallbackPriceOracle)
     }
 
     /// Admin approves a pending loan request (defaults to zero interest-only months).
