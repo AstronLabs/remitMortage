@@ -90,7 +90,7 @@ fn test_valid_swap_finalizes_only_once_admin_approves_an_equal_or_greater_value(
     assert!(f
         .pool
         .client
-        .get_pending_collateral_substitution(&f.loan_id)
+        .get_pending_collat_substitution(&f.loan_id)
         .is_some());
 
     f.pool.client.approve_collateral_substitution(&f.loan_id);
@@ -104,7 +104,7 @@ fn test_valid_swap_finalizes_only_once_admin_approves_an_equal_or_greater_value(
     assert!(f
         .pool
         .client
-        .get_pending_collateral_substitution(&f.loan_id)
+        .get_pending_collat_substitution(&f.loan_id)
         .is_none());
 }
 
@@ -146,7 +146,7 @@ fn test_admin_can_reject_a_pending_swap_leaving_collateral_untouched() {
     assert!(f
         .pool
         .client
-        .get_pending_collateral_substitution(&f.loan_id)
+        .get_pending_collat_substitution(&f.loan_id)
         .is_none());
     let collateral = f.pool.client.get_loan_collateral(&f.loan_id).unwrap();
     assert_eq!(collateral.initial_collateral, EXISTING_COLLATERAL);

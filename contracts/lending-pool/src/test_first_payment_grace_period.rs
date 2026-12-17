@@ -10,7 +10,10 @@
 
 use super::*;
 use crate::test_support::{funded, setup, Pool};
-use soroban_sdk::{Address, BytesN, Env};
+use soroban_sdk::{
+    testutils::{Address as _, Ledger as _},
+    Address, BytesN, Env,
+};
 
 const PRINCIPAL: i128 = 50_000;
 

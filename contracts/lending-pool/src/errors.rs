@@ -8,7 +8,7 @@ use soroban_sdk::contracterror;
 #[repr(u32)]
 pub enum PoolError {
     // Soroban caps a contract error enum at 50 variants. Discriminants 11, 15,
-    // 18, 19, 21, 42 and 27-31 belonged to variants nothing returned and are retired;
+    // 18, 19, 21, 23, 42 and 27-31 belonged to variants nothing returned and are retired;
     // don't reuse them.
     /// Contract has already been initialized.
     AlreadyInitialized = 1,
@@ -46,11 +46,10 @@ pub enum PoolError {
     DailyBorrowLimitExceeded = 20,
     /// Disbursement recipient is not a whitelisted contractor.
     UnauthorizedContractor = 22,
-    /// Refinancing requires at least 3 successful payments.
-    InsufficientPaymentHistory = 23,
     /// Interest rate for refinancing is below the allowed floor.
     InterestRateTooLow = 24,
-    /// Loan cannot be refinanced.
+    /// Loan cannot be refinanced (no schedule, a missed payment, or fewer
+    /// than 3 successful payments).
     RefinanceNotEligible = 25,
     /// Loan is not yet overdue, so it cannot be marked as defaulted.
     LoanNotOverdue = 26,

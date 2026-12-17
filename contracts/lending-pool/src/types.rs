@@ -1,7 +1,7 @@
 // Copyright (c) 2026 RemitMortgage Protocol Contributors
 // SPDX-License-Identifier: MIT
 
-use soroban_sdk::{contracttype, Address, BytesN, String, Symbol};
+use soroban_sdk::{contracttype, Address, BytesN, String, Symbol, Vec};
 
 /// Count and metadata for successful state-changing administrator operations.
 #[contracttype]
@@ -757,13 +757,6 @@ pub enum FeatureKey {
     /// Optional 32-byte SHA-256 hash referencing an off-chain promissory note
     /// or servicing agreement for a loan. Hash-only (no document or URL).
     LoanNoteHash(BytesN<32>),
-    /// Admin-configured pool utilization safety threshold in basis points
-    /// (0..=10_000). When non-zero, new loan originations are automatically
-    /// paused once pool utilization reaches or exceeds this threshold.
-    UtilizationPauseThresholdBps,
-    /// Latched automatic origination-pause flag triggered when pool
-    /// utilization reached or exceeded `UtilizationPauseThresholdBps`.
-    UtilizationAutoPaused,
 }
 
 /// Extension storage keys kept separate from [`FeatureKey`] so neither enum
@@ -866,10 +859,22 @@ pub enum PoolExtKey {
     /// A borrower-proposed collateral substitution awaiting admin approval,
     /// keyed by loan ID. Absent means no proposal is pending.
     PendingCollateralSubstitution(BytesN<32>),
-    /// Admin-configured decay schedule for investors' governance vote
-    /// weight. Absent means decay is disabled and every position votes at
-    /// full weight.
-    VoteWeightDecay,
+    /// Admin-configured pool utilization safety threshold in basis points
+    /// (0..=10_000). When non-zero, new loan originations are automatically
+    /// paused once pool utilization reaches or exceeds this threshold.
+    UtilizationPauseThresholdBps,
+    /// Latched automatic origination-pause flag triggered when pool
+    /// utilization reached or exceeded `UtilizationPauseThresholdBps`.
+    UtilizationAutoPaused,
+    /// Secondary price oracle consulted only when the primary's price is
+    /// stale or missing. Absent until `set_fallback_price_oracle` is called.
+    FallbackPriceOracle,
+    /// First-payment interest grace period in ledgers, counted from a loan's
+    /// first disbursement. Absent or `0` means none.
+    FirstPaymentGraceLedgers,
+    /// Set once the pool has been permanently retired; blocks new deposits
+    /// and originations.
+    PoolRetired,
 }
 
 /// Borrower risk tier, derived from the anchored verification score. Lower
