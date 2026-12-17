@@ -836,6 +836,13 @@ pub enum PoolExtKey {
     /// funds were insufficient to serve them immediately. Oldest entry is
     /// at the front (index 0). Absent means an empty queue.
     WithdrawalQueue,
+    /// Admin-configured compatible version range for the price oracle
+    /// dependency. Absent means no compatibility check is enforced.
+    OracleVersionRange,
+    /// Admin-configured compatible version range for the
+    /// verification-registry dependency. Absent means no compatibility
+    /// check is enforced.
+    VerificationRegistryVersionRange,
 }
 
 /// Borrower risk tier, derived from the anchored verification score. Lower
@@ -1019,6 +1026,17 @@ pub struct QueuedWithdrawal {
     pub amount: i128,
     /// Ledger sequence at which the request was submitted.
     pub queued_at_ledger: u32,
+}
+
+/// Admin-configured compatible version range `[min, max]` (inclusive) a
+/// cross-contract dependency must report via its own `version()` function.
+/// Checked when the dependency's address is configured (see
+/// `set_price_oracle` / `set_verification_registry`).
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct VersionRange {
+    pub min: u32,
+    pub max: u32,
 }
 
 /// Terms a loan was originated with, latched at creation and never changed

@@ -34,6 +34,9 @@ mod test_credit_line;
 mod test_withdrawal_queue;
 
 #[cfg(test)]
+mod test_dependency_version_check;
+
+#[cfg(test)]
 mod test_support;
 
 #[cfg(test)]
@@ -141,7 +144,7 @@ pub use crate::types::{
     PauseGroup, PayoffQuote, PendingCapChange, PendingHaircutChange, PendingRateCurveChange,
     PendingUpgradeRecord, PendingWindDown, PoolConfig, PoolExtKey, PoolHealth, ProofOfReserves,
     QueuedWithdrawal, RepaymentAssetRecord, RepaymentSchedule, RestructureProposal, RiskTier,
-    ScheduleView, Tranche, TrancheInfo, WindDownStatus, YieldMode,
+    ScheduleView, Tranche, TrancheInfo, VersionRange, WindDownStatus, YieldMode,
 };
 use soroban_sdk::xdr::ToXdr;
 use soroban_sdk::{
@@ -3724,14 +3727,40 @@ impl LendingPoolContract {
             .unwrap_or(0)
     }
 
+    /// Reads a cross-contract dependency's `version()` and checks it against
+    /// `range`. Fails clearly — rather than letting a mismatched or
+    /// unresponsive dependency be used silently — when the call doesn't
+    /// return a version, or the version falls outside the configured range.
+    fn check_dependency_version(
+        env: &Env,
+        dependency: &Address,
+        range: &VersionRange,
+    ) -> Result<(), PoolError> {
+        match env.try_invoke_contract::<u32, soroban_sdk::Error>(
+            dependency,
+            &Symbol::new(env, "version"),
+            Vec::new(env),
+        ) {
+            Ok(Ok(version)) if version >= range.min && version <= range.max => Ok(()),
+            _ => Err(PoolError::DependencyVersionIncompatible),
+        }
+    }
+
     /// Set the price oracle contract used to value collateral for the
     /// loan-to-value limit. Admin-only.
     ///
     /// The oracle must expose `get_price() -> i128`, a fixed-point price with
-    /// 7 decimals for one unit of collateral in pool-token terms.
+    /// 7 decimals for one unit of collateral in pool-token terms. When a
+    /// compatible version range is configured (`set_oracle_version_range`),
+    /// the new address's `version()` must fall inside it or the call fails
+    /// with `DependencyVersionIncompatible` instead of silently swapping in
+    /// a possibly-incompatible oracle.
     pub fn set_price_oracle(env: Env, oracle: Address) -> Result<(), PoolError> {
         let config = Self::read_config(&env)?;
         Self::authorize_admin_action(&env, &config.admin, "set_price_oracle");
+        if let Some(range) = Self::read_oracle_version_range(&env) {
+            Self::check_dependency_version(&env, &oracle, &range)?;
+        }
         env.storage().instance().set(&PoolExtKey::PriceOracle, &oracle);
         env.storage()
             .instance()
@@ -3743,6 +3772,35 @@ impl LendingPoolContract {
     /// The price oracle used for the loan-to-value limit, if one is set.
     pub fn get_price_oracle(env: Env) -> Option<Address> {
         env.storage().instance().get(&PoolExtKey::PriceOracle)
+    }
+
+    fn read_oracle_version_range(env: &Env) -> Option<VersionRange> {
+        env.storage().instance().get(&PoolExtKey::OracleVersionRange)
+    }
+
+    /// Sets the compatible version range `[min, max]` (inclusive) the price
+    /// oracle's own `version()` must fall inside for `set_price_oracle` to
+    /// accept it. Admin-only. Can be updated at any time, with no redeploy,
+    /// as the oracle's version evolves.
+    pub fn set_oracle_version_range(env: Env, min: u32, max: u32) -> Result<(), PoolError> {
+        let config = Self::read_config(&env)?;
+        Self::authorize_admin_action(&env, &config.admin, "set_oracle_version_range");
+        if min > max {
+            return Err(PoolError::InvalidAmount);
+        }
+        env.storage()
+            .instance()
+            .set(&PoolExtKey::OracleVersionRange, &VersionRange { min, max });
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+        Ok(())
+    }
+
+    /// The configured compatible version range for the price oracle
+    /// dependency, if one has been set.
+    pub fn get_oracle_version_range(env: Env) -> Option<VersionRange> {
+        Self::read_oracle_version_range(&env)
     }
 
     /// Admin approves a pending loan request (defaults to zero interest-only months).
@@ -8077,6 +8135,10 @@ impl LendingPoolContract {
         let config = Self::read_config(&env)?;
         Self::authorize_admin_action(&env, &config.admin, "set_verification_registry");
 
+        if let Some(range) = Self::read_verification_registry_version_range(&env) {
+            Self::check_dependency_version(&env, &registry, &range)?;
+        }
+
         env.storage()
             .instance()
             .set(&DataKey::VerificationRegistry, &registry);
@@ -8093,6 +8155,42 @@ impl LendingPoolContract {
     /// dynamic interest rate resolution from verification scores is disabled.
     pub fn get_verification_registry(env: Env) -> Option<Address> {
         Self::read_verification_registry(&env)
+    }
+
+    fn read_verification_registry_version_range(env: &Env) -> Option<VersionRange> {
+        env.storage()
+            .instance()
+            .get(&PoolExtKey::VerificationRegistryVersionRange)
+    }
+
+    /// Sets the compatible version range `[min, max]` (inclusive) the
+    /// verification-registry's own `version()` must fall inside for
+    /// `set_verification_registry` to accept it. Admin-only. Can be updated
+    /// at any time, with no redeploy, as the registry's version evolves.
+    pub fn set_verification_registry_version_range(
+        env: Env,
+        min: u32,
+        max: u32,
+    ) -> Result<(), PoolError> {
+        let config = Self::read_config(&env)?;
+        Self::authorize_admin_action(&env, &config.admin, "set_verification_registry_version_range");
+        if min > max {
+            return Err(PoolError::InvalidAmount);
+        }
+        env.storage().instance().set(
+            &PoolExtKey::VerificationRegistryVersionRange,
+            &VersionRange { min, max },
+        );
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+        Ok(())
+    }
+
+    /// The configured compatible version range for the verification-registry
+    /// dependency, if one has been set.
+    pub fn get_verification_registry_version_range(env: Env) -> Option<VersionRange> {
+        Self::read_verification_registry_version_range(&env)
     }
 
     // ── Loan Assumption Transfer (#561) ───────────────────────────────────

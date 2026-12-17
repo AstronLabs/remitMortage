@@ -132,6 +132,11 @@ pub enum PoolError {
     /// admin-set cooldown has not elapsed. The end of the cooldown is
     /// available from `get_loan_request_cooldown_end`.
     LoanRequestCooldownActive = 68,
+    /// A cross-contract dependency's reported `version()` is outside the
+    /// admin's configured compatible range, or it didn't respond with a
+    /// version at all. Checked when the dependency's address is configured
+    /// (`set_price_oracle`, `set_verification_registry`).
+    DependencyVersionIncompatible = 69,
 }
 
 #[contracterror]
