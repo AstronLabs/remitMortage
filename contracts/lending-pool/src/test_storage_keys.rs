@@ -133,6 +133,23 @@ fn test_storage_keys_do_not_collide() {
         FirstDeposit(a.clone()),
     ));
 
+    cases.extend(key_cases!(&env, PauseReasonKey;
+        LastPauseReason,
+    ));
+    cases.extend(key_cases!(&env, ReferralKey;
+        ReferralBps,
+        Referrer(a.clone()),
+    ));
+    cases.extend(key_cases!(&env, ServicingKey;
+        MaxServicingFeeIncreaseBps,
+        Servicer(id.clone()),
+        ServicerFeeBps(id.clone()),
+    ));
+    cases.extend(key_cases!(&env, HardshipExtensionKey;
+        Used(id.clone()),
+        HardshipApproved(id.clone()),
+    ));
+
     let types_src = include_str!("types.rs");
     assert_storage_keys(
         "lending-pool",
