@@ -144,6 +144,10 @@ export interface Config {
   draftStaleThresholdDays: number;
   /** Days after a stale notice before an unresumed Draft is soft-deleted (expired). */
   draftStaleExpiryGraceDays: number;
+  /** Days before a KYC document's expiry that the first ("far") reminder goes out. */
+  kycExpiryReminderFarDays: number;
+  /** Days before a KYC document's expiry that the second, more urgent ("near") reminder goes out. */
+  kycExpiryReminderNearDays: number;
   /** When true, registration requires a valid unused invite code (soft-launch gating). */
   inviteCodeRequired: boolean;
   /** When true, new applications are auto-assigned to an active reviewer (issue #621). */
@@ -414,6 +418,14 @@ export function loadConfig(): Config {
     ),
     draftStaleExpiryGraceDays: parseInt(
       process.env.DRAFT_STALE_EXPIRY_GRACE_DAYS || "7",
+      10
+    ),
+    kycExpiryReminderFarDays: parseInt(
+      process.env.KYC_EXPIRY_REMINDER_FAR_DAYS || "30",
+      10
+    ),
+    kycExpiryReminderNearDays: parseInt(
+      process.env.KYC_EXPIRY_REMINDER_NEAR_DAYS || "7",
       10
     ),
     inviteCodeRequired: process.env.INVITE_CODE_REQUIRED === "true",
