@@ -3,8 +3,10 @@
   "routes": [
     { "route": "/", "url": "/" },
     { "route": "/admin", "url": "/admin" },
+    { "route": "/admin/exports", "url": "/admin/exports" },
     { "route": "/analytics", "url": "/analytics" },
     { "route": "/application", "url": "/application" },
+    { "route": "/co-applicant/[token]", "url": "/co-applicant/sample-invite-token" },
     { "route": "/contractor", "url": "/contractor" },
     { "route": "/contractor/onboarding", "url": "/contractor/onboarding" },
     { "route": "/contractor/payout-history", "url": "/contractor/payout-history" },

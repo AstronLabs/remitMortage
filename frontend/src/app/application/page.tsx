@@ -16,6 +16,7 @@ import { announce } from "@/lib/announcer";
 import { useUnsavedChangesGuard } from "@/hooks/useUnsavedChangesGuard";
 import UnsavedChangesDialog from "@/components/forms/UnsavedChangesDialog";
 import ReferenceContactsStep from "@/components/ReferenceContactsStep";
+import CoApplicantInvite from "@/components/CoApplicantInvite";
 
 const Navbar = dynamic(() => import("@/components/Navbar"), { ssr: false });
 
@@ -159,6 +160,7 @@ function ApplicationPageInner() {
           </aside>
         </div>
         {inUnderwriting && <ReferenceContactsStep key={inUnderwriting.id} applicationId={inUnderwriting.id} />}
+        {inUnderwriting && <CoApplicantInvite key={`co-${inUnderwriting.id}`} applicationId={inUnderwriting.id} />}
         <section className="rm-list-section">
           <div className="rm-section-row">
             <div>

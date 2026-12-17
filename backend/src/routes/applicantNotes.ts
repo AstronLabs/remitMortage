@@ -4,6 +4,7 @@
 import { Router } from "express";
 import { requireAdmin, type AuthenticatedRequest } from "../middleware/auth.js";
 import { prisma } from "../services/db.js";
+import { getAccessibilityPreferenceForApplicant } from "../services/accessibilityPreference.js";
 
 // Prisma excludes relations from every default applicant projection.
 export const applicantNotesRouter = Router();
@@ -15,6 +16,18 @@ applicantNotesRouter.get("/:id/notes", async (req, res, next) => {
       where: { applicantId: req.params.id },
       orderBy: { createdAt: "desc" },
     }));
+  } catch (error) { next(error); }
+});
+
+// Staff view of the applicant's accessibility preference (issue #1202).
+applicantNotesRouter.get("/:id/accessibility-preference", async (req, res, next) => {
+  try {
+    const accessibilityPreference = await getAccessibilityPreferenceForApplicant(String(req.params.id));
+    if (accessibilityPreference === undefined) {
+      res.status(404).json({ error: "applicant_not_found" });
+      return;
+    }
+    res.json({ applicantId: req.params.id, accessibilityPreference });
   } catch (error) { next(error); }
 });
 
