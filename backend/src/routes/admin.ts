@@ -51,6 +51,7 @@ import {
   type ManualStatusChangeReason,
 } from "../services/manualStatusChangeReason.js";
 import { mergeApplicants, MergeValidationError } from "../services/applicantMerge.js";
+import { performOnBehalfOfAction, type OnBehalfOfActionType } from "../services/onBehalfOfActions.js";
 import { promoteWaitlistBatch } from "../services/inviteCode.js";
 import { runSuspiciousActivityScan } from "../services/suspiciousActivity.js";
 import { getTaxIdMatchesForApplication } from "../services/taxIdDedup.js";
@@ -231,6 +232,43 @@ adminRouter.post("/applicants/merge", requireAdmin, async (req: AuthenticatedReq
     return res.status(500).json({ error: "merge_failed", message: err?.message ?? "merge failed" });
   }
 });
+
+// On-behalf-of admin actions (issue #1097) — every action here requires a
+// reason and is written to the audit trail in the same step, distinct from
+// a user's own self-service change to the same resource.
+const ON_BEHALF_OF_ACTION_TYPES: OnBehalfOfActionType[] = ["UPDATE_COMMUNICATION_PREFERENCE"];
+
+adminRouter.post(
+  "/users/:address/on-behalf-of-actions",
+  requireAdmin,
+  async (req: AuthenticatedRequest, res: Response) => {
+    const { actionType, reason, payload } = req.body ?? {};
+    if (typeof actionType !== "string" || !ON_BEHALF_OF_ACTION_TYPES.includes(actionType as OnBehalfOfActionType)) {
+      return res.status(400).json({
+        error: "invalid_request",
+        message: `actionType must be one of: ${ON_BEHALF_OF_ACTION_TYPES.join(", ")}`,
+      });
+    }
+    if (typeof reason !== "string" || !reason.trim()) {
+      return res.status(400).json({ error: "invalid_request", message: "reason is required" });
+    }
+
+    try {
+      const result = await performOnBehalfOfAction({
+        adminAddress: req.user?.walletAddress ?? "admin",
+        targetAddress: String(req.params.address),
+        actionType: actionType as OnBehalfOfActionType,
+        reason,
+        ipAddress: req.ip,
+        payload,
+      });
+      return res.status(200).json(result);
+    } catch (err: any) {
+      logger.error("On-behalf-of action failed", { error: err });
+      return res.status(400).json({ error: "action_failed", message: err?.message ?? "action failed" });
+    }
+  }
+);
 
 adminRouter.post("/loans/bulk-review", requireAdmin, async (req: AuthenticatedRequest, res: Response) => {
   const body = req.body ?? {};
