@@ -17,6 +17,7 @@ mod amount_validation;
 mod errors;
 mod events;
 mod pause_reason;
+mod referral;
 mod types;
 
 #[cfg(test)]
@@ -128,6 +129,9 @@ mod test_repayment_reference;
 
 #[cfg(test)]
 mod test_pause_reason;
+
+#[cfg(test)]
+mod test_referral;
 
 pub use crate::errors::{BatchRepayError, LoanAssumptionError, PoolError, RateAdjustmentError};
 use crate::events::emit_event;
