@@ -30,6 +30,8 @@ import { milestoneRouter } from "./routes/milestone.js";
 import { analyticsRouter } from "./routes/analytics.js";
 import { auditRouter } from "./routes/audit.js";
 import { kycRouter } from "./routes/kyc.js";
+import { applicantNotesRouter } from "./routes/applicantNotes.js";
+import { statusRouter } from "./routes/status.js";
 import { watchlistRouter } from "./routes/watchlist.js";
 import { investorRouter, investorAdminRouter } from "./routes/investor.js";
 import { notificationsRouter } from "./routes/notifications.js";
@@ -359,6 +361,7 @@ app.use("/api/did", sensitiveRateLimiter, didRouter);
 // kycRouter applies its own per-route auth (borrower wallet auth on upload,
 // operator API key on token issuance/decryption), so it is mounted bare.
 app.use("/api/kyc", kycRouter);
+app.use("/api/admin/applicants", applicantNotesRouter);
 app.use("/api/watchlist", authMiddleware, readYourWritesMiddleware, watchlistRouter);
 app.use("/api/investor", mutationRateLimiter, authMiddleware, readYourWritesMiddleware, investorRouter);
 app.use("/api/notifications", notificationsRouter);

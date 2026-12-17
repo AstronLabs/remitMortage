@@ -10,7 +10,6 @@ import { encryptKycUpload, KycUploadRequest } from "../middleware/kycEncryption.
 import {
   storeEncryptedDocument,
   getEncryptedDocument,
-  listApplicantDocuments,
   listAllApplicantDocuments,
   updateDocumentReview,
   type KycDocumentStatus,
@@ -286,6 +285,10 @@ kycRouter.post(
         documentId: record.documentId,
         uploadedAt: record.uploadedAt,
         scanStatus: record.scanStatus,
+        ...(record.manualReviewRequired && {
+          status: record.status,
+          message: record.reviewMessage,
+        }),
         ocr: ocrResponse,
       });
     } catch (error) {
@@ -825,3 +828,28 @@ kycRouter.get(
     }
   }
 );
+
+kycRouter.get("/reviews/pending/manual", requireOperatorKey, async (_req, res, next) => {
+  try {
+    const documents = await listAllApplicantDocuments();
+    res.json(documents.filter(doc => doc.status === "Under Review"));
+  } catch (error) { next(error); }
+});
+
+kycRouter.patch("/:documentId/review", requireOperatorKey, async (req, res, next) => {
+  const { status, message } = req.body ?? {};
+  if (!/^[a-f0-9-]{36}$/i.test(String(req.params.documentId)) ||
+      !KYC_REVIEW_STATUSES.has(status) || status === "Uploaded" ||
+      (message !== undefined && typeof message !== "string")) {
+    res.status(400).json({ error: "invalid_review" });
+    return;
+  }
+  try {
+    const result = await updateDocumentReview(String(req.params.documentId), status, message, "staff");
+    if (!result) {
+      res.status(404).json({ error: "document_not_found" });
+      return;
+    }
+    res.json(result);
+  } catch (error) { next(error); }
+});
