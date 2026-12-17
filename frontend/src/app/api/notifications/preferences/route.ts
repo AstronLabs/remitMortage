@@ -3,6 +3,7 @@
 
 import { NextRequest, NextResponse } from "next/server";
 import { resolveEventChannels, validateEventChannels } from "@/lib/notificationChannels";
+import { DEFAULT_COMMUNICATION_CONSENT } from "@/lib/communicationConsent";
 
 export async function GET(request: NextRequest) {
   const { searchParams } = new URL(request.url);
@@ -45,6 +46,8 @@ export async function GET(request: NextRequest) {
       governanceFrequency: "IMMEDIATE",
       webhookUrl: "",
       eventChannels: resolveEventChannels({ emailAlerts: true, smsAlerts: false }),
+      marketingConsent: DEFAULT_COMMUNICATION_CONSENT.marketing,
+      transactionalConsent: DEFAULT_COMMUNICATION_CONSENT.transactional,
     },
   });
 }

@@ -10,6 +10,7 @@ import {
   validateEventChannels,
   type EventChannels,
 } from "@/lib/notificationChannels";
+import { DEFAULT_COMMUNICATION_CONSENT } from "@/lib/communicationConsent";
 
 type NotificationFrequency = "IMMEDIATE" | "DAILY_DIGEST" | "WEEKLY_DIGEST";
 
@@ -36,6 +37,9 @@ type UserSettingsPayload = {
     webhookUrl?: string;
     /** Channels per event type (issue #1116); supersedes the global emailAlerts/smsAlerts. */
     eventChannels?: Partial<EventChannels>;
+    /** Marketing and transactional consent are independent flags (issue #1293). */
+    marketingConsent?: boolean;
+    transactionalConsent?: boolean;
   };
   contractor?: {
     businessName?: string;
@@ -99,6 +103,8 @@ export async function GET(request: NextRequest) {
       governanceFrequency: "IMMEDIATE" as NotificationFrequency,
       webhookUrl: "",
       eventChannels: resolveEventChannels({ emailAlerts: true, smsAlerts: false }),
+      marketingConsent: DEFAULT_COMMUNICATION_CONSENT.marketing,
+      transactionalConsent: DEFAULT_COMMUNICATION_CONSENT.transactional,
     },
     contractor: { businessName: "", registrationNumber: "", serviceRegion: "" },
     textSize: DEFAULT_TEXT_SIZE,
@@ -211,6 +217,14 @@ export async function POST(request: NextRequest) {
         governanceFrequency: body.notifications?.governanceFrequency ?? previous?.notifications?.governanceFrequency ?? "IMMEDIATE",
         webhookUrl: body.notifications?.webhookUrl !== undefined ? webhookUrl : (previous?.notifications?.webhookUrl ?? ""),
         eventChannels,
+        marketingConsent:
+          typeof body.notifications?.marketingConsent === "boolean"
+            ? body.notifications.marketingConsent
+            : (previous?.notifications?.marketingConsent ?? DEFAULT_COMMUNICATION_CONSENT.marketing),
+        transactionalConsent:
+          typeof body.notifications?.transactionalConsent === "boolean"
+            ? body.notifications.transactionalConsent
+            : (previous?.notifications?.transactionalConsent ?? DEFAULT_COMMUNICATION_CONSENT.transactional),
       },
       contractor: {
         businessName: body.contractor?.businessName?.trim() ?? previous?.contractor?.businessName ?? "",
