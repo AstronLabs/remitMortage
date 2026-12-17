@@ -9,6 +9,9 @@ jest.mock("../services/db.js", () => ({
     notification: {
       create: jest.fn(),
     },
+    digestEntry: {
+      create: jest.fn(),
+    },
   },
   getNotificationPreference: jest.fn(),
 }));
@@ -43,10 +46,15 @@ function lastCreateData() {
   return (prisma.notification.create as jest.Mock).mock.calls.at(-1)?.[0].data;
 }
 
+function lastDigestEntryData() {
+  return (prisma.digestEntry.create as jest.Mock).mock.calls.at(-1)?.[0].data;
+}
+
 describe("dispatchMaturityAlerts — frequency-aware delivery", () => {
   beforeEach(() => {
     jest.clearAllMocks();
     (prisma.notification.create as jest.Mock).mockResolvedValue({ id: "notif-1" });
+    (prisma.digestEntry.create as jest.Mock).mockResolvedValue({ id: "digest-1" });
   });
 
   afterEach(() => {
@@ -68,7 +76,7 @@ describe("dispatchMaturityAlerts — frequency-aware delivery", () => {
     expect(lastCreateData().nextRetryAt).toBeUndefined();
   });
 
-  it("defers a deposits-category alert to the next daily digest window", async () => {
+  it("batches a deposits-category alert into the next daily digest window instead of sending it individually", async () => {
     jest.useFakeTimers().setSystemTime(new Date("2026-01-05T10:00:00.000Z")); // Monday 10:00 UTC
 
     (getNotificationPreference as jest.Mock).mockResolvedValue(
@@ -81,10 +89,14 @@ describe("dispatchMaturityAlerts — frequency-aware delivery", () => {
       target: "3000",
     });
 
-    expect(lastCreateData().nextRetryAt).toEqual(new Date("2026-01-06T09:00:00.000Z"));
+    // Queued for the digest, not sent as its own individually-timed notification.
+    expect(prisma.notification.create).not.toHaveBeenCalled();
+    expect(lastDigestEntryData().dueAt).toEqual(new Date("2026-01-06T09:00:00.000Z"));
+    expect(lastDigestEntryData().recipient).toBe("borrower@example.com");
+    expect(lastDigestEntryData().channel).toBe("EMAIL");
   });
 
-  it("defers a milestones-category alert to the next weekly digest window", async () => {
+  it("batches a milestones-category alert into the next weekly digest window instead of sending it individually", async () => {
     jest.useFakeTimers().setSystemTime(new Date("2026-01-05T10:00:00.000Z")); // Monday 10:00 UTC, past 09:00
 
     (getNotificationPreference as jest.Mock).mockResolvedValue(
@@ -96,7 +108,8 @@ describe("dispatchMaturityAlerts — frequency-aware delivery", () => {
       milestoneName: "Foundation",
     });
 
-    expect(lastCreateData().nextRetryAt).toEqual(new Date("2026-01-12T09:00:00.000Z"));
+    expect(prisma.notification.create).not.toHaveBeenCalled();
+    expect(lastDigestEntryData().dueAt).toEqual(new Date("2026-01-12T09:00:00.000Z"));
   });
 
   it("reflects a changed governance preference on the very next dispatch", async () => {
@@ -110,12 +123,13 @@ describe("dispatchMaturityAlerts — frequency-aware delivery", () => {
     expect(lastCreateData().nextRetryAt).toBeUndefined();
 
     // User changes the preference to WEEKLY_DIGEST — the very next matching
-    // event must honor it without any other code change.
+    // event must honor it without any other code change, batching it instead
+    // of sending it individually.
     (getNotificationPreference as jest.Mock).mockResolvedValue(
       basePreferences({ governanceFrequency: "WEEKLY_DIGEST", timezone: "UTC", startHour: "09:00" })
     );
     await dispatchMaturityAlerts(ADDRESS, { type: "GOVERNANCE_PROPOSAL", message: "Proposal #2" });
-    expect(lastCreateData().nextRetryAt).toEqual(new Date("2026-01-12T09:00:00.000Z"));
+    expect(lastDigestEntryData().dueAt).toEqual(new Date("2026-01-12T09:00:00.000Z"));
   });
 
   it("does not send a governance alert when governanceAlerts is disabled, regardless of frequency", async () => {

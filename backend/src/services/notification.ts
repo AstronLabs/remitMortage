@@ -189,6 +189,58 @@ export async function queueNotification(
 }
 
 /**
+ * Queues a digest-eligible notification for later batching instead of
+ * sending it on its own (issue #1098). Nothing is dispatched here — the
+ * entry just waits in `DigestEntry` until `processDueDigests` combines every
+ * entry for this recipient/channel into one summary at `dueAt`.
+ */
+export async function queueForDigest(
+  recipient: string,
+  channel: NotificationType,
+  subject: string,
+  content: string,
+  dueAt: Date
+) {
+  return prisma.digestEntry.create({
+    data: { recipient, channel, subject, content, dueAt },
+  });
+}
+
+/**
+ * Sends the due daily/weekly digest summaries: one notification per
+ * recipient/channel pair combining every `DigestEntry` whose `dueAt` has
+ * passed, instead of each notification going out individually.
+ */
+export async function processDueDigests(now: Date = new Date()): Promise<number> {
+  const due = await prisma.digestEntry.findMany({
+    where: { dueAt: { lte: now } },
+    orderBy: { createdAt: "asc" },
+  });
+  if (due.length === 0) return 0;
+
+  const groups = new Map<string, { recipient: string; channel: NotificationType; entries: typeof due }>();
+  for (const entry of due) {
+    const key = `${entry.recipient}\u0000${entry.channel}`;
+    const group = groups.get(key);
+    if (group) {
+      group.entries.push(entry);
+    } else {
+      groups.set(key, { recipient: entry.recipient, channel: entry.channel as NotificationType, entries: [entry] });
+    }
+  }
+
+  let sent = 0;
+  for (const group of groups.values()) {
+    const summary = group.entries.map((entry) => `${entry.subject}: ${entry.content}`).join("\n");
+    await queueNotification(group.recipient, group.channel, `Your daily digest:\n${summary}`, 0);
+    sent++;
+  }
+
+  await prisma.digestEntry.deleteMany({ where: { id: { in: due.map((entry) => entry.id) } } });
+  return sent;
+}
+
+/**
  * Dispatches a single notification. Handles success, failure, and schedules retries.
  */
 export async function dispatchNotification(id: string): Promise<boolean> {
@@ -509,21 +561,38 @@ export async function dispatchMaturityAlerts(
     return legacyToggle;
   }
 
+  // A digest-eligible notification (non-urgent, opted into DAILY_DIGEST or
+  // WEEKLY_DIGEST) is batched instead of sent on its own: it waits in
+  // DigestEntry and goes out combined with the rest of the day's/week's
+  // notifications at `delayMs` (the already-computed digest time), rather
+  // than as its own individually-timed delivery. Webhooks are left out —
+  // they are machine integrations, not an interruption a person opted to
+  // bundle.
+  const isDigestEligible =
+    !isUrgent && !isSecurity && (frequency === "DAILY_DIGEST" || frequency === "WEEKLY_DIGEST");
+  const dueAt = new Date(Date.now() + delayMs);
+
+  function deliver(recipient: string, channel: Exclude<NotificationType, "WEBHOOK">): Promise<any> {
+    return isDigestEligible
+      ? queueForDigest(recipient, channel, subject, text, dueAt)
+      : queueNotification(recipient, channel, `${subject}: ${text}`, delayMs);
+  }
+
   const dispatches: Promise<any>[] = [];
 
   if (email && channelEnabled("EMAIL", Boolean(emailAlerts))) {
-    dispatches.push(queueNotification(email, "EMAIL", `${subject}: ${text}`, delayMs));
+    dispatches.push(deliver(email, "EMAIL"));
   }
 
   if (phone && channelEnabled("SMS", Boolean(smsAlerts))) {
-    dispatches.push(queueNotification(phone, "SMS", `${subject}: ${text}`, delayMs));
+    dispatches.push(deliver(phone, "SMS"));
   }
 
   // Push has no legacy toggle to fall back to (it didn't exist as a channel
   // before this matrix), so an uncategorized event type (PAYMENT_MISSED)
   // simply never sends push.
   if (channelEnabled("PUSH", false)) {
-    dispatches.push(queueNotification(applicantAddress, "PUSH", `${subject}: ${text}`, delayMs));
+    dispatches.push(deliver(applicantAddress, "PUSH"));
   }
 
   if (webhookUrl) {

@@ -65,6 +65,22 @@ model Notification {
   @@index([status, nextRetryAt])
 }
 
+/// Holds a digest-eligible notification (issue #1098) until `dueAt`, when
+/// `processDueDigests` combines every entry for the same recipient/channel
+/// into one summary instead of sending each individually.
+model DigestEntry {
+  id        String   @id @default(uuid())
+  recipient String
+  channel   String // "EMAIL" | "SMS" | "PUSH"
+  subject   String
+  content   String
+  dueAt     DateTime
+  createdAt DateTime @default(now())
+
+  @@index([dueAt])
+  @@index([recipient, channel])
+}
+
 model InAppNotification {
   id            String   @id @default(uuid())
   walletAddress String
