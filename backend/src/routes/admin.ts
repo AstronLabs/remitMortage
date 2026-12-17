@@ -1,6 +1,39 @@
 // Copyright (c) 2026 RemitMortgage Protocol Contributors
 // SPDX-License-Identifier: MIT
 
+import { AppError } from "../errors/catalog.js";
+import {
+  DEPRECATED_ENDPOINTS,
+  deprecated,
+  getDeprecatedEndpointUsage,
+  resetDeprecatedEndpointUsage,
+} from "../middleware/apiVersioning.js";
+import {
+  enqueueManualVerificationReview,
+  getManualVerificationReviewItem,
+  getVerificationProviderHealthMonitor,
+  listManualVerificationQueue,
+  resetVerificationFallbackState,
+  resolveManualVerificationReview,
+  setVerificationProviderHealthMonitor,
+  VerificationProviderHealthMonitor,
+  verifyIdentityWithManualFallback,
+  type ManualVerificationReviewStatus,
+  type VerificationProviderKind,
+} from "../services/verificationProviderHealth.js";
+
+export {
+  DEPRECATED_ENDPOINTS,
+  deprecated,
+  enqueueManualVerificationReview,
+  getManualVerificationReviewItem,
+  resetDeprecatedEndpointUsage,
+  resetVerificationFallbackState,
+  setVerificationProviderHealthMonitor,
+  VerificationProviderHealthMonitor,
+  verifyIdentityWithManualFallback,
+};
+
 import { Router, Request, Response } from "express";
 import type { LoanReference } from "@prisma/client";
 import { StrKey } from "@stellar/stellar-sdk";

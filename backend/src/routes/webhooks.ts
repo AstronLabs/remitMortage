@@ -48,6 +48,27 @@ import {
   WEBHOOK_SCHEMA_VERSIONS,
   WEBHOOK_EVENT_TOPICS,
 } from "../services/webhookSchemas.js";
+import { AppError } from "../errors/catalog.js";
+import { isAdminRequest } from "../security/requireResourceOwnership.js";
+import {
+  clearSubscriptionRetryConfig,
+  computeRetryScheduleMs,
+  DEFAULT_WEBHOOK_RETRY_PLATFORM_LIMITS,
+  getSubscriptionRetryConfig,
+  getWebhookRetryPlatformLimits,
+  resetAllSubscriptionRetryConfigs,
+  resetWebhookRetryPlatformLimits,
+  resolveSubscriptionRetryPolicy,
+  setSubscriptionRetryConfig,
+  setWebhookRetryPlatformLimits,
+} from "../services/webhookRetryPolicy.js";
+
+export {
+  DEFAULT_WEBHOOK_RETRY_PLATFORM_LIMITS,
+  getSubscriptionRetryConfig,
+  resetAllSubscriptionRetryConfigs,
+  resetWebhookRetryPlatformLimits,
+};
 
 export const webhooksRouter = Router();
 
@@ -202,7 +223,17 @@ webhooksRouter.post(
   "/subscriptions",
   requireAdmin,
   async (req: Request, res: Response): Promise<void> => {
-    const { label, url, topics, ownerAddress, webhookSchemaVersion } = req.body ?? {};
+    const {
+      label,
+      url,
+      topics,
+      ownerAddress,
+      webhookSchemaVersion,
+      retryCount,
+      backoffMs,
+      backoffIntervalMs,
+      retryConfig,
+    } = req.body ?? {};
 
     if (!label || typeof label !== "string" || label.trim() === "") {
       res.status(400).json({ error: "validation", message: "`label` is required" });
@@ -239,6 +270,10 @@ webhooksRouter.post(
         topics: topics as EventTopic[] | undefined,
         ownerAddress: ownerAddress ?? undefined,
         webhookSchemaVersion,
+        retryCount,
+        backoffMs,
+        backoffIntervalMs,
+        retryConfig,
       });
 
       res.status(201).json({
@@ -249,6 +284,10 @@ webhooksRouter.post(
           "Store the secret immediately. It will not be shown again.",
       });
     } catch (err) {
+      if (err instanceof AppError) {
+        res.status(err.statusCode).json({ error: "validation", code: err.code, message: err.message });
+        return;
+      }
       const message = err instanceof Error ? err.message : "Failed to create subscription";
       res.status(500).json({ error: "server_error", message });
     }
@@ -858,21 +897,116 @@ webhooksRouter.post(
   }
 );
 
-webhooksRouter.post("/subscriptions/:id/test", authMiddleware, async (req: AuthenticatedRequest, res) => {
-  const ownerAddress = req.user?.walletAddress;
-  if (!ownerAddress) return res.sendStatus(401);
-  const where = { id: String(req.params.id), ownerAddress, status: "active" as const };
-  const sub = await prisma.webhookSubscription.findFirst({
-    where, select: { url: true, secret: true },
-  });
-  if (!sub) return res.sendStatus(404);
-  const now = new Date();
-  // Claim the slot atomically across workers, including failed attempts.
-  const claim = await prisma.webhookSubscription.updateMany({
-    where: { ...where, ...sub, OR: [{ lastTestAt: null }, { lastTestAt: { lte: new Date(+now - 60000) } }] },
-    data: { lastTestAt: now },
-  });
-  if (!claim.count) return res.set("Retry-After", "60").sendStatus(429);
-  const delivered = await sendTestEvent(sub);
-  return res.sendStatus(delivered ? 204 : 502);
-});
+// ---------------------------------------------------------------------------
+// Platform & per-subscription retry backoff configuration (issue #1198)
+// ---------------------------------------------------------------------------
+
+webhooksRouter.get(
+  "/retry-policy",
+  requireAdmin,
+  (_req: Request, res: Response): void => {
+    res.json({ limits: getWebhookRetryPlatformLimits() });
+  }
+);
+
+webhooksRouter.put(
+  "/retry-policy",
+  requireAdmin,
+  (req: Request, res: Response): void => {
+    try {
+      const limits = setWebhookRetryPlatformLimits(req.body ?? {});
+      res.json({ limits });
+    } catch (err) {
+      if (err instanceof AppError) {
+        res.status(err.statusCode).json({ error: "validation", code: err.code, message: err.message });
+        return;
+      }
+      const message = err instanceof Error ? err.message : "Failed to update retry limits";
+      res.status(500).json({ error: "server_error", message });
+    }
+  }
+);
+
+webhooksRouter.put(
+  "/subscriptions/:id/retry-policy",
+  authMiddleware,
+  async (req: AuthenticatedRequest, res: Response): Promise<void> => {
+    const id = Array.isArray(req.params.id) ? req.params.id[0] : req.params.id;
+    try {
+      const existing = await getSubscription(id);
+      if (!existing) {
+        res.status(404).json({ error: "not_found", code: "NOT_FOUND", message: "Subscription not found" });
+        return;
+      }
+
+      const isAdmin = isAdminRequest(req);
+      const isOwner =
+        Boolean(existing.ownerAddress) &&
+        Boolean(req.user?.walletAddress) &&
+        existing.ownerAddress === req.user?.walletAddress;
+      if (!isAdmin && !isOwner) {
+        res.status(403).json({
+          error: "forbidden",
+          code: "FORBIDDEN",
+          message: "Only an administrator or the subscription owner may configure retry behavior.",
+        });
+        return;
+      }
+
+      const retryPolicy = setSubscriptionRetryConfig(id, req.body ?? {});
+      res.json({
+        subscriptionId: id,
+        retryPolicy,
+        scheduleMs: computeRetryScheduleMs(retryPolicy),
+        limits: getWebhookRetryPlatformLimits(),
+      });
+    } catch (err) {
+      if (err instanceof AppError) {
+        res.status(err.statusCode).json({ error: "validation", code: err.code, message: err.message });
+        return;
+      }
+      const message = err instanceof Error ? err.message : "Failed to update subscription retry policy";
+      res.status(500).json({ error: "server_error", message });
+    }
+  }
+);
+
+webhooksRouter.delete(
+  "/subscriptions/:id/retry-policy",
+  authMiddleware,
+  async (req: AuthenticatedRequest, res: Response): Promise<void> => {
+    const id = Array.isArray(req.params.id) ? req.params.id[0] : req.params.id;
+    try {
+      const existing = await getSubscription(id);
+      if (!existing) {
+        res.status(404).json({ error: "not_found", code: "NOT_FOUND", message: "Subscription not found" });
+        return;
+      }
+
+      const isAdmin = isAdminRequest(req);
+      const isOwner =
+        Boolean(existing.ownerAddress) &&
+        Boolean(req.user?.walletAddress) &&
+        existing.ownerAddress === req.user?.walletAddress;
+      if (!isAdmin && !isOwner) {
+        res.status(403).json({
+          error: "forbidden",
+          code: "FORBIDDEN",
+          message: "Only an administrator or the subscription owner may reset retry behavior.",
+        });
+        return;
+      }
+
+      const retryPolicy = clearSubscriptionRetryConfig(id);
+      res.json({
+        subscriptionId: id,
+        retryPolicy,
+        scheduleMs: computeRetryScheduleMs(retryPolicy),
+        limits: getWebhookRetryPlatformLimits(),
+      });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : "Failed to reset subscription retry policy";
+      res.status(500).json({ error: "server_error", message });
+    }
+  }
+);
