@@ -82,3 +82,22 @@ export async function logAudit(params: {
     console.error("Audit log sync failure:", error);
   }
 }
+
+export async function logAdminConfigChange(params: {
+  configKey: string;
+  previousValue: unknown;
+  newValue: unknown;
+  actorAddress?: string;
+  ipAddress?: string;
+}) {
+  return logAudit({
+    action: "admin.config.updated",
+    actorAddress: params.actorAddress,
+    ipAddress: params.ipAddress,
+    metadata: {
+      configKey: params.configKey,
+      previousValue: params.previousValue,
+      newValue: params.newValue,
+    },
+  });
+}
