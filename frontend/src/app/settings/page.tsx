@@ -16,6 +16,13 @@ import NotificationFrequencyControl, {
 } from "@/components/NotificationFrequencyControl";
 import TimezoneSettings from "@/components/TimezoneSettings";
 import NotificationChannelMatrix from "@/components/NotificationChannelMatrix";
+import CommunicationConsentToggles from "@/components/CommunicationConsentToggles";
+import {
+  DEFAULT_COMMUNICATION_CONSENT,
+  consentPayload,
+  resolveCommunicationConsent,
+  type CommunicationConsent,
+} from "@/lib/communicationConsent";
 import {
   globalFlagsFromEventChannels,
   resolveEventChannels,
@@ -32,6 +39,9 @@ const PushNotificationPanel = dynamic(
   () => import("../../components/PushNotificationPanel"),
   { ssr: false }
 );
+const DataExportPanel = dynamic(() => import("../../components/DataExportPanel"), {
+  ssr: false,
+});
 const RecoveryCodesManager = dynamic(() => import("../../components/RecoveryCodesManager"), {
   ssr: false,
 });
@@ -219,6 +229,7 @@ export default function SettingsPage() {
   const [eventChannels, setEventChannels] = useState<EventChannels>(() =>
     resolveEventChannels({ emailAlerts: true, smsAlerts: false })
   );
+  const [consent, setConsent] = useState<CommunicationConsent>(DEFAULT_COMMUNICATION_CONSENT);
   const [webhookUrl, setWebhookUrl] = useState("https://partner.example.com/remitmortgage/webhook");
   const [businessName, setBusinessName] = useState("Keystone Build Partners");
   const [registrationNumber, setRegistrationNumber] = useState("NG-RC-204918");
@@ -264,6 +275,7 @@ export default function SettingsPage() {
               // Seeds any event type without its own channels from the global
               // email/SMS setting, so pre-existing preferences carry over.
               setEventChannels(resolveEventChannels(data.settings.notifications));
+              setConsent(resolveCommunicationConsent(data.settings.notifications));
               if (data.settings.notifications.webhookUrl !== undefined) {
                 setWebhookUrl(data.settings.notifications.webhookUrl);
               }
@@ -352,6 +364,7 @@ export default function SettingsPage() {
             ...notifications,
             ...globalChannelFlags,
             eventChannels,
+            ...consentPayload(consent),
             webhookUrl,
             depositsFrequency: frequencies.deposits,
             milestonesFrequency: frequencies.milestones,
@@ -372,6 +385,7 @@ export default function SettingsPage() {
           phone,
           ...globalChannelFlags,
           eventChannels,
+          ...consentPayload(consent),
           escrowApproaching: notifications.escrowApproaching,
           escrowReached: notifications.escrowReached,
           paymentMissed: notifications.paymentMissed,
@@ -510,6 +524,7 @@ export default function SettingsPage() {
                       <input aria-label="Data saver" type="checkbox" checked={dataSaver} onChange={(event) => setDataSaver(event.target.checked)} className="mt-1 h-5 w-5 accent-cyan-500" />
                     </label>
                   </div>
+                  <DataExportPanel />
                 </section>
               )}
 
@@ -701,6 +716,18 @@ export default function SettingsPage() {
                         lockedReason="Security alerts always send immediately and can't be delayed or batched — this keeps you from missing unauthorized account activity while waiting on a digest."
                       />
                     </div>
+                  </div>
+
+                  {/* Communication consent — marketing vs. transactional (issue #1293) */}
+                  <div className="space-y-3 pt-2 border-t border-slate-800">
+                    <h3 className="text-xs font-bold uppercase tracking-wider text-cyan-400">
+                      7. Communication Consent
+                    </h3>
+                    <p className="text-xs text-slate-400">
+                      Marketing and transactional messages are controlled separately. Changing one
+                      never changes the other.
+                    </p>
+                    <CommunicationConsentToggles value={consent} onChange={setConsent} />
                   </div>
 
                   <div className="p-4 rounded-xl bg-slate-950/60 border border-slate-800 flex items-center justify-between text-xs text-slate-400">

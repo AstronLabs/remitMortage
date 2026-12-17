@@ -189,6 +189,34 @@ model WorkspaceInvitation {
   @@index([status])
 }
 
+/// Admin override of the reapplication cooldown (issue #1200). Lets the
+/// wallet reapply before the cooldown from any application that ended
+/// before `grantedAt` would otherwise allow.
+model ReapplicationCooldownOverride {
+  stellarAddress String   @id
+  grantedBy      String
+  reason         String
+  grantedAt      DateTime @default(now())
+}
+
+/// A long-running export requested by an admin (issue #1199). Status is one
+/// of QUEUED, RUNNING, COMPLETE or FAILED. Only the requesting admin can read
+/// a job's status.
+model AdminExportJob {
+  id            String    @id @default(uuid())
+  requestedBy   String
+  kind          String
+  status        String    @default("QUEUED")
+  processedRows Int?
+  totalRows     Int?
+  error         String?
+  createdAt     DateTime  @default(now())
+  startedAt     DateTime?
+  completedAt   DateTime?
+
+  @@index([requestedBy, createdAt])
+}
+
 model ApplicantNote {
   id          String    @id @default(uuid())
   applicantId String
@@ -231,6 +259,10 @@ model Applicant {
   addressVerificationDetail String?
   addressVerifiedAt         DateTime?
   addressProviderReference  String?
+  /// Optional accommodation the applicant asked staff to respect (issue
+  /// #1202), e.g. extra time or always speaking to a person. Encrypted at
+  /// rest. Shown to staff only and never read by scoring or underwriting.
+  accessibilityPreference   String?
   createdAt          DateTime           @default(now())
   updatedAt          DateTime           @updatedAt
   verificationResults VerificationResult[]

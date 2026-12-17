@@ -112,6 +112,7 @@ import {
   reassignApplicationReviewer,
 } from "../services/assignmentQueue.js";
 import { getReviewerHandoffContext } from "../services/reviewerHandoff.js";
+import { readAccessibilityPreference } from "../services/accessibilityPreference.js";
 import { listApplicantsPage } from "../services/applicants.js";
 import {
   decodeCursor,
@@ -468,7 +469,12 @@ adminRouter.get("/applications/:id/handoff", requireAdmin, async (req: Authentic
       assignedReviewerId: application.assignedReviewerId ?? null,
       assignedReviewerEmail: application.assignedReviewerEmail ?? null,
     });
-    return res.json(context);
+    // Issue #1202: the reviewer picking up this applicant sees any
+    // accommodation they asked for, alongside the handoff context.
+    return res.json({
+      ...context,
+      accessibilityPreference: readAccessibilityPreference(application.applicant?.accessibilityPreference),
+    });
   } catch (error) {
     logger.error("Reviewer handoff context error", { error, applicationId: id });
     return res.status(500).json({ error: "failed_to_load_handoff" });

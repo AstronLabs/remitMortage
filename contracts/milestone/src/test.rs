@@ -127,6 +127,15 @@ mod mockpool {
             let disbursed: i128 = env.storage().instance().get(&MKey::Disbursed).unwrap_or(0);
             cap.saturating_sub(disbursed)
         }
+
+        /// What `complete_project` calls to learn a loan's remaining
+        /// (undisbursed) allotment. This mock has only one loan, so it
+        /// ignores `_loan_id` and returns the same figure as `remaining_cap`.
+        pub fn remaining_allotment(env: Env, _loan_id: BytesN<32>) -> i128 {
+            let cap: i128 = env.storage().instance().get(&MKey::Cap).unwrap();
+            let disbursed: i128 = env.storage().instance().get(&MKey::Disbursed).unwrap_or(0);
+            cap.saturating_sub(disbursed)
+        }
     }
 }
 
@@ -1770,4 +1779,162 @@ fn test_reorder_keeps_records_and_balances() {
 
     assert_eq!(token.balance(&h.pool_id), pool_before);
     assert_eq!(h.milestone.get_milestone(&b), record_before);
+}
+
+// ── Project completion and refund (#1072) ──────────────────────────────────
+
+#[test]
+fn test_refund_after_full_completion() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let h = setup(&env, 1, 1, 5_000, 10_000);
+    let borrower = Address::generate(&env);
+    h.pool.set_loan_borrower(&loan_id(&env), &borrower);
+
+    let pid = proposal_id(&env);
+    h.milestone.propose_milestone(
+        &h.contractor,
+        &pid,
+        &loan_id(&env),
+        &1_000i128,
+        &evidence(&env),
+        &cidv0(&env),
+    );
+    h.milestone
+        .approve_milestone(&h.approvers.get(0).unwrap(), &pid);
+    env.ledger().set_sequence_number(100);
+    h.milestone.release_milestone(&pid);
+
+    h.milestone
+        .set_milestone_order(&loan_id(&env), &soroban_sdk::vec![&env, pid.clone()]);
+
+    // Pool cap 5,000, only 1,000 disbursed: 4,000 is the unused allotment.
+    let refunded = h.milestone.complete_project(&loan_id(&env));
+    assert_eq!(refunded, 4_000);
+    assert_eq!(h.pool.total_refunded(), 4_000);
+
+    let (_, topics, data) = env.events().all().last().unwrap();
+    assert_eq!(
+        Symbol::try_from_val(&env, &topics.get(0).unwrap()).unwrap(),
+        symbol_short!("ms_done")
+    );
+    let (refunded_amount, depositor): (i128, Address) =
+        TryFromVal::try_from_val(&env, &data).unwrap();
+    assert_eq!(refunded_amount, 4_000);
+    assert_eq!(depositor, borrower);
+}
+
+#[test]
+fn test_refund_rejected_while_a_milestone_is_still_pending() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let h = setup(&env, 1, 1, 5_000, 10_000);
+    h.pool
+        .set_loan_borrower(&loan_id(&env), &Address::generate(&env));
+
+    let ids = propose_n(&h, 2);
+    let (first, second) = (ids.get(0).unwrap(), ids.get(1).unwrap());
+    h.milestone
+        .approve_milestone(&h.approvers.get(0).unwrap(), &first);
+    env.ledger().set_sequence_number(100);
+    h.milestone.release_milestone(&first);
+    // `second` is left Proposed — never approved, disbursed, or waived.
+
+    h.milestone.set_milestone_order(&loan_id(&env), &ids);
+
+    let err = h.milestone.try_complete_project(&loan_id(&env));
+    assert_eq!(err, Err(Ok(MilestoneError::InvalidStatus)));
+    assert_eq!(h.pool.total_refunded(), 0);
+}
+
+#[test]
+fn test_a_waived_milestone_does_not_block_completion() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let h = setup(&env, 1, 1, 5_000, 10_000);
+    let borrower = Address::generate(&env);
+    h.pool.set_loan_borrower(&loan_id(&env), &borrower);
+
+    let ids = propose_n(&h, 2);
+    let (disbursed_id, waived_id) = (ids.get(0).unwrap(), ids.get(1).unwrap());
+    h.milestone
+        .approve_milestone(&h.approvers.get(0).unwrap(), &disbursed_id);
+    env.ledger().set_sequence_number(100);
+    h.milestone.release_milestone(&disbursed_id);
+    h.milestone.waive_milestone(&waived_id);
+    assert_eq!(
+        h.milestone.get_milestone(&waived_id).status,
+        MilestoneStatus::Waived
+    );
+
+    h.milestone.set_milestone_order(&loan_id(&env), &ids);
+
+    let refunded = h.milestone.complete_project(&loan_id(&env));
+    assert_eq!(refunded, 4_000);
+}
+
+#[test]
+fn test_zero_balance_refund_is_a_no_op_not_an_error() {
+    let env = Env::default();
+    env.mock_all_auths();
+    // Pool cap exactly matches the one milestone's amount: nothing is left.
+    let h = setup(&env, 1, 1, 1_000, 10_000);
+    h.pool
+        .set_loan_borrower(&loan_id(&env), &Address::generate(&env));
+
+    let pid = proposal_id(&env);
+    h.milestone.propose_milestone(
+        &h.contractor,
+        &pid,
+        &loan_id(&env),
+        &1_000i128,
+        &evidence(&env),
+        &cidv0(&env),
+    );
+    h.milestone
+        .approve_milestone(&h.approvers.get(0).unwrap(), &pid);
+    env.ledger().set_sequence_number(100);
+    h.milestone.release_milestone(&pid);
+
+    h.milestone
+        .set_milestone_order(&loan_id(&env), &soroban_sdk::vec![&env, pid.clone()]);
+
+    let refunded = h.milestone.complete_project(&loan_id(&env));
+    assert_eq!(refunded, 0);
+    // No refund call was made at all — the counter never moved.
+    assert_eq!(h.pool.total_refunded(), 0);
+}
+
+#[test]
+fn test_completion_requires_a_milestone_order_to_have_been_set() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let h = setup(&env, 1, 1, 5_000, 10_000);
+
+    // No set_milestone_order call was ever made for this loan.
+    let err = h.milestone.try_complete_project(&loan_id(&env));
+    assert_eq!(err, Err(Ok(MilestoneError::InvalidMilestoneOrder)));
+}
+
+#[test]
+fn test_waiving_a_disbursed_milestone_is_rejected() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let h = setup(&env, 1, 1, 5_000, 10_000);
+    let pid = proposal_id(&env);
+    h.milestone.propose_milestone(
+        &h.contractor,
+        &pid,
+        &loan_id(&env),
+        &1_000i128,
+        &evidence(&env),
+        &cidv0(&env),
+    );
+    h.milestone
+        .approve_milestone(&h.approvers.get(0).unwrap(), &pid);
+    env.ledger().set_sequence_number(100);
+    h.milestone.release_milestone(&pid);
+
+    let err = h.milestone.try_waive_milestone(&pid);
+    assert_eq!(err, Err(Ok(MilestoneError::InvalidStatus)));
 }

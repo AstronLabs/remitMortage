@@ -81,6 +81,12 @@ mod test_max_ltv;
 mod test_tranche_share_cap;
 
 #[cfg(test)]
+mod test_tranche_migration;
+
+#[cfg(test)]
+mod test_collateral_substitution;
+
+#[cfg(test)]
 mod test_rate_adjustment_caps;
 
 #[cfg(test)]
@@ -159,7 +165,8 @@ pub use crate::types::{
     HalvingInfo, InvestorLockupPosition, InvestorRecord, LoanAssumptionRequest,
     LoanClosingStatement, LoanCollateralRecord, LoanIntroConfig, LoanOriginTerms, LoanPhase,
     LoanPortabilitySnapshot, LoanRecord, LoanStatus, LoanSummary, LoanSummaryPage, LockupTier,
-    PauseGroup, PayoffQuote, PendingCapChange, PendingHaircutChange, PendingRateCurveChange,
+    PauseGroup, PayoffQuote, PendingCapChange, PendingCollateralSubstitution,
+    PendingHaircutChange, PendingRateCurveChange,
     PendingUpgradeRecord, PendingWindDown, PoolConfig, PoolExtKey, PoolHealth, ProofOfReserves,
     QueuedWithdrawal, RepaymentAssetRecord, RepaymentSchedule, RestructureProposal, RiskTier,
     ScheduleView, Tranche, TrancheInfo, VersionRange, WindDownStatus, YieldMode,
@@ -3728,16 +3735,24 @@ impl LendingPoolContract {
                 price
             }
         };
-        let collateral = Self::get_or_default_loan_collateral(env, loan_id, loan);
-        let value = collateral
-            .initial_collateral
-            .checked_mul(price)?
-            / ORACLE_PRICE_SCALE;
+        let value = amount.checked_mul(price)? / ORACLE_PRICE_SCALE;
         if value > 0 {
             Some(value)
         } else {
             None
         }
+    }
+
+    /// The collateral value the price oracle puts on `loan_id`'s collateral,
+    /// in pool-token units. See `oracle_value_for_amount` for the failure
+    /// modes that come back as `None`.
+    fn collateral_value_from_oracle(
+        env: &Env,
+        loan_id: &BytesN<32>,
+        loan: &LoanRecord,
+    ) -> Option<i128> {
+        let collateral = Self::get_or_default_loan_collateral(env, loan_id, loan);
+        Self::oracle_value_for_amount(env, collateral.initial_collateral)
     }
 
     /// Enforces the pool's maximum loan-to-value ratio at origination.
@@ -6035,6 +6050,144 @@ impl LendingPoolContract {
             .get(&DataKey::LoanCollateral(loan_id.clone()))
     }
 
+    /// Borrower proposes replacement collateral for an active loan. Takes
+    /// effect only once the admin approves it (see
+    /// `approve_collateral_substitution`) — this call alone changes nothing
+    /// about the loan's actual collateral.
+    pub fn propose_collateral_substitution(
+        env: Env,
+        loan_id: BytesN<32>,
+        new_amount: i128,
+        new_asset_class: Symbol,
+    ) -> Result<(), PoolError> {
+        Self::check_not_paused(&env)?;
+        Self::validate_positive_amount(new_amount)?;
+
+        let loan = Self::read_loan(&env, &loan_id)?;
+        if loan.status != LoanStatus::Approved {
+            return Err(PoolError::InvalidLoanState);
+        }
+        loan.borrower.require_auth();
+
+        env.storage().persistent().set(
+            &PoolExtKey::PendingCollateralSubstitution(loan_id.clone()),
+            &PendingCollateralSubstitution {
+                new_amount,
+                new_asset_class: new_asset_class.clone(),
+            },
+        );
+
+        let loan_seq = Self::next_loan_seq(&env, &loan_id);
+        emit_event(
+            &env,
+            1,
+            (Symbol::new(&env, "collateral_sub_proposed"), loan_id),
+            (new_amount, new_asset_class, loan_seq),
+        );
+        Ok(())
+    }
+
+    /// Admin approves a pending collateral substitution. Finalized only if
+    /// both the existing and replacement collateral can be freshly priced
+    /// and the replacement's oracle value is at or above the existing
+    /// collateral's — a stale or missing price for either asset blocks the
+    /// swap (`InvalidCollateralRatio`) rather than letting it through with
+    /// no check. Admin-only.
+    ///
+    /// # Errors
+    /// * `InvalidLoanState` — no substitution is pending for this loan.
+    /// * `InvalidCollateralRatio` — the existing or replacement collateral
+    ///   has no fresh oracle price.
+    /// * `CollateralRatioBreached` — the replacement is worth less than the
+    ///   collateral it would replace.
+    pub fn approve_collateral_substitution(
+        env: Env,
+        loan_id: BytesN<32>,
+    ) -> Result<(), PoolError> {
+        Self::check_not_paused(&env)?;
+        let config = Self::read_config(&env)?;
+        Self::authorize_admin_action(&env, &config.admin, "approve_collateral_substitution");
+
+        let loan = Self::read_loan(&env, &loan_id)?;
+        let pending: PendingCollateralSubstitution = env
+            .storage()
+            .persistent()
+            .get(&PoolExtKey::PendingCollateralSubstitution(loan_id.clone()))
+            .ok_or(PoolError::InvalidLoanState)?;
+
+        let existing = Self::get_or_default_loan_collateral(&env, &loan_id, &loan);
+        let existing_value = Self::oracle_value_for_amount(&env, existing.initial_collateral)
+            .ok_or(PoolError::InvalidCollateralRatio)?;
+        let new_value = Self::oracle_value_for_amount(&env, pending.new_amount)
+            .ok_or(PoolError::InvalidCollateralRatio)?;
+        if new_value < existing_value {
+            return Err(PoolError::CollateralRatioBreached);
+        }
+
+        let record = LoanCollateralRecord {
+            initial_collateral: pending.new_amount,
+            released_collateral: existing.released_collateral,
+            min_collateral_ratio_bps: existing.min_collateral_ratio_bps,
+            asset_class: pending.new_asset_class.clone(),
+        };
+        env.storage()
+            .persistent()
+            .set(&DataKey::LoanCollateral(loan_id.clone()), &record);
+        env.storage()
+            .persistent()
+            .remove(&PoolExtKey::PendingCollateralSubstitution(loan_id.clone()));
+
+        let loan_seq = Self::next_loan_seq(&env, &loan_id);
+        emit_event(
+            &env,
+            1,
+            (Symbol::new(&env, "collateral_sub_approved"), loan_id),
+            (existing_value, new_value, loan_seq),
+        );
+        Ok(())
+    }
+
+    /// Admin rejects a pending collateral substitution, leaving the
+    /// existing collateral untouched. Admin-only.
+    pub fn reject_collateral_substitution(
+        env: Env,
+        loan_id: BytesN<32>,
+    ) -> Result<(), PoolError> {
+        let config = Self::read_config(&env)?;
+        Self::authorize_admin_action(&env, &config.admin, "reject_collateral_substitution");
+
+        if !env
+            .storage()
+            .persistent()
+            .has(&PoolExtKey::PendingCollateralSubstitution(loan_id.clone()))
+        {
+            return Err(PoolError::InvalidLoanState);
+        }
+        env.storage()
+            .persistent()
+            .remove(&PoolExtKey::PendingCollateralSubstitution(loan_id.clone()));
+
+        let loan_seq = Self::next_loan_seq(&env, &loan_id);
+        emit_event(
+            &env,
+            1,
+            (Symbol::new(&env, "collateral_sub_rejected"), loan_id),
+            loan_seq,
+        );
+        Ok(())
+    }
+
+    /// Returns the collateral substitution currently awaiting admin
+    /// approval for `loan_id`, if any.
+    pub fn get_pending_collateral_substitution(
+        env: Env,
+        loan_id: BytesN<32>,
+    ) -> Option<PendingCollateralSubstitution> {
+        env.storage()
+            .persistent()
+            .get(&PoolExtKey::PendingCollateralSubstitution(loan_id))
+    }
+
     fn get_or_default_loan_collateral(
         env: &Env,
         loan_id: &BytesN<32>,
@@ -7809,6 +7962,101 @@ impl LendingPoolContract {
     /// and total losses absorbed by the tranche.
     pub fn get_tranche_info(env: Env, tranche: Tranche) -> TrancheInfo {
         Self::read_tranche_info(&env, &tranche)
+    }
+
+    /// The tranche a loan is currently tagged under. Absent means
+    /// `Tranche::Junior` — see `PoolExtKey::LoanTranche`.
+    fn read_loan_tranche(env: &Env, loan_id: &BytesN<32>) -> Tranche {
+        env.storage()
+            .persistent()
+            .get(&PoolExtKey::LoanTranche(loan_id.clone()))
+            .unwrap_or(Tranche::Junior)
+    }
+
+    fn set_loan_tranche(env: &Env, loan_id: &BytesN<32>, tranche: &Tranche) {
+        env.storage()
+            .persistent()
+            .set(&PoolExtKey::LoanTranche(loan_id.clone()), tranche);
+    }
+
+    fn read_tranche_loan_exposure(env: &Env, tranche: &Tranche) -> i128 {
+        env.storage()
+            .instance()
+            .get(&PoolExtKey::TrancheLoanExposure(tranche.clone()))
+            .unwrap_or(0)
+    }
+
+    fn set_tranche_loan_exposure(env: &Env, tranche: &Tranche, exposure: i128) {
+        env.storage()
+            .instance()
+            .set(&PoolExtKey::TrancheLoanExposure(tranche.clone()), &exposure);
+    }
+
+    /// Returns the tranche `loan_id` is currently tagged under.
+    pub fn get_loan_tranche(env: Env, loan_id: BytesN<32>) -> Tranche {
+        Self::read_loan_tranche(&env, &loan_id)
+    }
+
+    /// Move an active loan from the tranche it's currently tagged under to
+    /// `destination`. Admin-only.
+    ///
+    /// The loan record itself — balance, accrued interest, repayment
+    /// history — is never touched, so it survives the move unchanged by
+    /// construction: only the tag and the two tranches' exposure totals
+    /// change. Rejected if the destination tranche's deposited capital
+    /// could not cover its loan exposure with this loan added
+    /// (`TrancheCapExceeded`), or if the loan isn't active.
+    pub fn migrate_loan_tranche(
+        env: Env,
+        loan_id: BytesN<32>,
+        destination: Tranche,
+    ) -> Result<(), PoolError> {
+        let config = Self::read_config(&env)?;
+        Self::authorize_admin_action(&env, &config.admin, "migrate_loan_tranche");
+
+        let loan = Self::read_loan(&env, &loan_id)?;
+        if loan.status != LoanStatus::Approved {
+            return Err(PoolError::InvalidLoanState);
+        }
+
+        let source = Self::read_loan_tranche(&env, &loan_id);
+        if source == destination {
+            return Ok(());
+        }
+
+        let destination_info = Self::read_tranche_info(&env, &destination);
+        let destination_exposure = Self::read_tranche_loan_exposure(&env, &destination);
+        let new_destination_exposure = destination_exposure.saturating_add(loan.outstanding_debt);
+        if new_destination_exposure > destination_info.total_deposited {
+            return Err(PoolError::TrancheCapExceeded);
+        }
+
+        let source_exposure = Self::read_tranche_loan_exposure(&env, &source);
+        Self::set_tranche_loan_exposure(
+            &env,
+            &source,
+            source_exposure.saturating_sub(loan.outstanding_debt),
+        );
+        Self::set_tranche_loan_exposure(&env, &destination, new_destination_exposure);
+        Self::set_loan_tranche(&env, &loan_id, &destination);
+
+        let loan_seq = Self::next_loan_seq(&env, &loan_id);
+        let source_symbol = match source {
+            Tranche::Senior => symbol_short!("senior"),
+            Tranche::Junior => symbol_short!("junior"),
+        };
+        let destination_symbol = match destination {
+            Tranche::Senior => symbol_short!("senior"),
+            Tranche::Junior => symbol_short!("junior"),
+        };
+        emit_event(
+            &env,
+            1,
+            (Symbol::new(&env, "tranche_migrated"), loan_id.clone()),
+            (source_symbol, destination_symbol, loan_seq),
+        );
+
+        Ok(())
     }
 
     /// Returns the total senior liquidity in the pool.

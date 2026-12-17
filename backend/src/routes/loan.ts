@@ -96,6 +96,7 @@ import {
 } from "../security/requireResourceOwnership.js";
 import type { AuthenticatedRequest } from "../middleware/auth.js";
 import { countryForBorrower, paymentCutoff } from "../services/businessCalendar.js";
+import { checkReapplicationCooldown } from "../services/reapplicationCooldown.js";
 import {
   decodeCursor,
   parsePageQuery,
@@ -204,6 +205,20 @@ loanRouter.post("/apply", requireRpcAvailable(), idempotencyMiddleware, validate
         error: "kyc_documents_expired",
         message: "One or more of your KYC documents have expired. Please renew them before submitting a loan application.",
       });
+    }
+
+    // Issue #1200: after a rejection or withdrawal the wallet waits out the
+    // reapplication cooldown unless an admin granted an override.
+    if (applicant) {
+      const cooldown = await checkReapplicationCooldown(applicant.id, borrowerAddress);
+      if (cooldown.blocked) {
+        const reapplyAfter = cooldown.reapplyAfter.toISOString();
+        return res.status(409).json({
+          error: "reapplication_cooldown",
+          message: `Your previous application was ${cooldown.endedStatus.toLowerCase()}. You may reapply after ${reapplyAfter}.`,
+          reapplyAfter,
+        });
+      }
     }
 
     const escrowOk = escrowTargetMetForAmount(amount);

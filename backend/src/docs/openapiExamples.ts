@@ -303,6 +303,70 @@ export const OPERATION_EXAMPLES: Readonly<Record<string, OperationExamples>> = {
       401: unauthorized,
     },
   },
+  "GET /api/user/accessibility-preference": {
+    responses: {
+      200: { accessibilityPreference: "Please give me extra time on calls" },
+      404: { error: "applicant_not_found" },
+    },
+  },
+  "PUT /api/user/accessibility-preference": {
+    request: { accessibilityPreference: "Please give me extra time on calls" },
+    responses: {
+      200: { accessibilityPreference: "Please give me extra time on calls" },
+      400: { error: "invalid_accessibility_preference", message: "accessibilityPreference must be at most 500 characters" },
+      404: { error: "applicant_not_found" },
+    },
+  },
+  "GET /api/admin/reapplication-cooldown": {
+    responses: { 200: { cooldownDays: 30, maxCooldownDays: 365 } },
+  },
+  "PUT /api/admin/reapplication-cooldown": {
+    request: { cooldownDays: 14 },
+    responses: {
+      200: { cooldownDays: 14 },
+      400: { error: "invalid_cooldown_days", message: "cooldownDays must be an integer between 0 and 365" },
+    },
+  },
+  "POST /api/admin/applicants/{address}/reapplication-override": {
+    request: { reason: "Rejected on a data entry error" },
+    responses: {
+      201: { stellarAddress: ADDRESS, grantedBy: ADDRESS, reason: "Rejected on a data entry error", grantedAt: TS },
+      400: { error: "invalid_reason", message: "reason is required and must be at most 1000 characters" },
+    },
+  },
+  "GET /api/admin/export-jobs": {
+    responses: {
+      200: {
+        jobs: [
+          {
+            id: UUID,
+            kind: "loan_applications",
+            status: "RUNNING",
+            progress: { processedRows: 500, totalRows: 2000, percent: 25 },
+            error: null,
+            createdAt: TS,
+            startedAt: TS,
+            completedAt: null,
+          },
+        ],
+      },
+    },
+  },
+  "GET /api/admin/export-jobs/{id}": {
+    responses: {
+      200: {
+        id: UUID,
+        kind: "loan_applications",
+        status: "COMPLETE",
+        progress: null,
+        error: null,
+        createdAt: TS,
+        startedAt: TS,
+        completedAt: TS,
+      },
+      404: { error: "export_job_not_found" },
+    },
+  },
 
   // ── Tenant and status ─────────────────────────────────────────────────
   "GET /api/tenant/branding": {
