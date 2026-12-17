@@ -1310,3 +1310,33 @@ model SanctionsScreeningEvent {
   @@index([screeningId, createdAt])
   @@index([partyType, partyAddress])
 }
+
+/// A borrower's formal dispute of one line item on one of their statements.
+/// status moves OPEN -> UNDER_REVIEW -> RESOLVED. outcome (UPHELD | REJECTED),
+/// adjustmentAmount and resolutionNote are set when an admin resolves it and
+/// are shown to the borrower who filed it. Kept as strings, not enums, so a
+/// new status never needs a migration.
+model StatementDispute {
+  id                String    @id @default(uuid())
+  loanApplicationId String
+  borrowerAddress   String
+  /// Statement period, YYYY-MM.
+  statementPeriod   String
+  lineItemId        String
+  lineItemLabel     String?
+  reason            String
+  status            String    @default("OPEN")
+  outcome           String?
+  adjustmentAmount  Float     @default(0)
+  resolutionNote    String?
+  reviewedBy        String?
+  reviewStartedAt   DateTime?
+  resolvedBy        String?
+  resolvedAt        DateTime?
+  createdAt         DateTime  @default(now())
+  updatedAt         DateTime  @updatedAt
+
+  @@index([loanApplicationId, statementPeriod])
+  @@index([borrowerAddress])
+  @@index([status, createdAt])
+}
