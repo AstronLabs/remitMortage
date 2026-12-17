@@ -1,6 +1,8 @@
 // Copyright (c) 2026 RemitMortgage Protocol Contributors
 // SPDX-License-Identifier: MIT
 
+import { getRejectionExample } from "./documentRejectionGuidance";
+
 export type LoanType = "purchase" | "construction";
 export type DocumentChecklistStatus =
   | "missing"
@@ -141,6 +143,13 @@ export interface ChecklistItem {
   document?: ApplicantDocument;
   /** Reviewer's reason, present only for rejected items. */
   rejectionReason?: string;
+  /**
+   * A short, concrete example of what's needed, present only when
+   * `rejectionReason` matches a documented category with a clear fix (see
+   * `documentRejectionGuidance.ts`). Absent for a reason with no such
+   * category — the raw `rejectionReason` still displays on its own.
+   */
+  rejectionExample?: string;
 }
 
 /** Every document the loan type requires, with its current state and action. */
@@ -151,15 +160,19 @@ export function buildDocumentChecklist(
   return REQUIRED_DOCUMENTS[loanType].map((required) => {
     const document = getLatestDocument(required.type, documents);
     const state = toChecklistItemState(document?.status ?? "missing");
+    const rejectionReason =
+      state === "rejected"
+        ? document?.reviewMessage?.trim() || "No reason was provided by the reviewer."
+        : undefined;
+    const rejectionExample = rejectionReason ? getRejectionExample(rejectionReason) : undefined;
     return {
       type: required.type,
       label: required.label,
       state,
       action: getChecklistItemAction(state),
       ...(document ? { document } : {}),
-      ...(state === "rejected"
-        ? { rejectionReason: document?.reviewMessage?.trim() || "No reason was provided by the reviewer." }
-        : {}),
+      ...(rejectionReason ? { rejectionReason } : {}),
+      ...(rejectionExample ? { rejectionExample } : {}),
     };
   });
 }
