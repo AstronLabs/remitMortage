@@ -72,6 +72,9 @@ mod test_tranche_share_cap;
 mod test_tranche_migration;
 
 #[cfg(test)]
+mod test_collateral_substitution;
+
+#[cfg(test)]
 mod test_rate_adjustment_caps;
 
 #[cfg(test)]
@@ -150,7 +153,8 @@ pub use crate::types::{
     HalvingInfo, InvestorLockupPosition, InvestorRecord, LoanAssumptionRequest,
     LoanClosingStatement, LoanCollateralRecord, LoanIntroConfig, LoanOriginTerms, LoanPhase,
     LoanPortabilitySnapshot, LoanRecord, LoanStatus, LoanSummary, LoanSummaryPage, LockupTier,
-    PauseGroup, PayoffQuote, PendingCapChange, PendingHaircutChange, PendingRateCurveChange,
+    PauseGroup, PayoffQuote, PendingCapChange, PendingCollateralSubstitution,
+    PendingHaircutChange, PendingRateCurveChange,
     PendingUpgradeRecord, PendingWindDown, PoolConfig, PoolExtKey, PoolHealth, ProofOfReserves,
     QueuedWithdrawal, RepaymentAssetRecord, RepaymentSchedule, RestructureProposal, RiskTier,
     ScheduleView, Tranche, TrancheInfo, VersionRange, WindDownStatus, YieldMode,
@@ -3634,8 +3638,8 @@ impl LendingPoolContract {
         Ok(())
     }
 
-    /// The collateral value the price oracle puts on `loan_id`'s collateral,
-    /// in pool-token units.
+    /// The price oracle's value for `amount` units of collateral, in
+    /// pool-token units.
     ///
     /// Reads the oracle's `get_price` through `try_invoke_contract`, so the
     /// oracle's own guards apply as they stand: an oracle with aggregation
@@ -3643,11 +3647,7 @@ impl LendingPoolContract {
     /// staleness window), and one that has never been given a price fails
     /// outright. Any such failure, a missing oracle, or a non-positive price
     /// or value comes back as `None` — the pool never guesses a value.
-    fn collateral_value_from_oracle(
-        env: &Env,
-        loan_id: &BytesN<32>,
-        loan: &LoanRecord,
-    ) -> Option<i128> {
+    fn oracle_value_for_amount(env: &Env, amount: i128) -> Option<i128> {
         let oracle: Address = env.storage().instance().get(&PoolExtKey::PriceOracle)?;
         let price = match env.try_invoke_contract::<i128, soroban_sdk::Error>(
             &oracle,
@@ -3657,16 +3657,24 @@ impl LendingPoolContract {
             Ok(Ok(price)) if price > 0 => price,
             _ => return None,
         };
-        let collateral = Self::get_or_default_loan_collateral(env, loan_id, loan);
-        let value = collateral
-            .initial_collateral
-            .checked_mul(price)?
-            / ORACLE_PRICE_SCALE;
+        let value = amount.checked_mul(price)? / ORACLE_PRICE_SCALE;
         if value > 0 {
             Some(value)
         } else {
             None
         }
+    }
+
+    /// The collateral value the price oracle puts on `loan_id`'s collateral,
+    /// in pool-token units. See `oracle_value_for_amount` for the failure
+    /// modes that come back as `None`.
+    fn collateral_value_from_oracle(
+        env: &Env,
+        loan_id: &BytesN<32>,
+        loan: &LoanRecord,
+    ) -> Option<i128> {
+        let collateral = Self::get_or_default_loan_collateral(env, loan_id, loan);
+        Self::oracle_value_for_amount(env, collateral.initial_collateral)
     }
 
     /// Enforces the pool's maximum loan-to-value ratio at origination.
@@ -5915,6 +5923,144 @@ impl LendingPoolContract {
         env.storage()
             .persistent()
             .get(&DataKey::LoanCollateral(loan_id.clone()))
+    }
+
+    /// Borrower proposes replacement collateral for an active loan. Takes
+    /// effect only once the admin approves it (see
+    /// `approve_collateral_substitution`) — this call alone changes nothing
+    /// about the loan's actual collateral.
+    pub fn propose_collateral_substitution(
+        env: Env,
+        loan_id: BytesN<32>,
+        new_amount: i128,
+        new_asset_class: Symbol,
+    ) -> Result<(), PoolError> {
+        Self::check_not_paused(&env)?;
+        Self::validate_positive_amount(new_amount)?;
+
+        let loan = Self::read_loan(&env, &loan_id)?;
+        if loan.status != LoanStatus::Approved {
+            return Err(PoolError::InvalidLoanState);
+        }
+        loan.borrower.require_auth();
+
+        env.storage().persistent().set(
+            &PoolExtKey::PendingCollateralSubstitution(loan_id.clone()),
+            &PendingCollateralSubstitution {
+                new_amount,
+                new_asset_class: new_asset_class.clone(),
+            },
+        );
+
+        let loan_seq = Self::next_loan_seq(&env, &loan_id);
+        emit_event(
+            &env,
+            1,
+            (Symbol::new(&env, "collateral_sub_proposed"), loan_id),
+            (new_amount, new_asset_class, loan_seq),
+        );
+        Ok(())
+    }
+
+    /// Admin approves a pending collateral substitution. Finalized only if
+    /// both the existing and replacement collateral can be freshly priced
+    /// and the replacement's oracle value is at or above the existing
+    /// collateral's — a stale or missing price for either asset blocks the
+    /// swap (`InvalidCollateralRatio`) rather than letting it through with
+    /// no check. Admin-only.
+    ///
+    /// # Errors
+    /// * `InvalidLoanState` — no substitution is pending for this loan.
+    /// * `InvalidCollateralRatio` — the existing or replacement collateral
+    ///   has no fresh oracle price.
+    /// * `CollateralRatioBreached` — the replacement is worth less than the
+    ///   collateral it would replace.
+    pub fn approve_collateral_substitution(
+        env: Env,
+        loan_id: BytesN<32>,
+    ) -> Result<(), PoolError> {
+        Self::check_not_paused(&env)?;
+        let config = Self::read_config(&env)?;
+        Self::authorize_admin_action(&env, &config.admin, "approve_collateral_substitution");
+
+        let loan = Self::read_loan(&env, &loan_id)?;
+        let pending: PendingCollateralSubstitution = env
+            .storage()
+            .persistent()
+            .get(&PoolExtKey::PendingCollateralSubstitution(loan_id.clone()))
+            .ok_or(PoolError::InvalidLoanState)?;
+
+        let existing = Self::get_or_default_loan_collateral(&env, &loan_id, &loan);
+        let existing_value = Self::oracle_value_for_amount(&env, existing.initial_collateral)
+            .ok_or(PoolError::InvalidCollateralRatio)?;
+        let new_value = Self::oracle_value_for_amount(&env, pending.new_amount)
+            .ok_or(PoolError::InvalidCollateralRatio)?;
+        if new_value < existing_value {
+            return Err(PoolError::CollateralRatioBreached);
+        }
+
+        let record = LoanCollateralRecord {
+            initial_collateral: pending.new_amount,
+            released_collateral: existing.released_collateral,
+            min_collateral_ratio_bps: existing.min_collateral_ratio_bps,
+            asset_class: pending.new_asset_class.clone(),
+        };
+        env.storage()
+            .persistent()
+            .set(&DataKey::LoanCollateral(loan_id.clone()), &record);
+        env.storage()
+            .persistent()
+            .remove(&PoolExtKey::PendingCollateralSubstitution(loan_id.clone()));
+
+        let loan_seq = Self::next_loan_seq(&env, &loan_id);
+        emit_event(
+            &env,
+            1,
+            (Symbol::new(&env, "collateral_sub_approved"), loan_id),
+            (existing_value, new_value, loan_seq),
+        );
+        Ok(())
+    }
+
+    /// Admin rejects a pending collateral substitution, leaving the
+    /// existing collateral untouched. Admin-only.
+    pub fn reject_collateral_substitution(
+        env: Env,
+        loan_id: BytesN<32>,
+    ) -> Result<(), PoolError> {
+        let config = Self::read_config(&env)?;
+        Self::authorize_admin_action(&env, &config.admin, "reject_collateral_substitution");
+
+        if !env
+            .storage()
+            .persistent()
+            .has(&PoolExtKey::PendingCollateralSubstitution(loan_id.clone()))
+        {
+            return Err(PoolError::InvalidLoanState);
+        }
+        env.storage()
+            .persistent()
+            .remove(&PoolExtKey::PendingCollateralSubstitution(loan_id.clone()));
+
+        let loan_seq = Self::next_loan_seq(&env, &loan_id);
+        emit_event(
+            &env,
+            1,
+            (Symbol::new(&env, "collateral_sub_rejected"), loan_id),
+            loan_seq,
+        );
+        Ok(())
+    }
+
+    /// Returns the collateral substitution currently awaiting admin
+    /// approval for `loan_id`, if any.
+    pub fn get_pending_collateral_substitution(
+        env: Env,
+        loan_id: BytesN<32>,
+    ) -> Option<PendingCollateralSubstitution> {
+        env.storage()
+            .persistent()
+            .get(&PoolExtKey::PendingCollateralSubstitution(loan_id))
     }
 
     fn get_or_default_loan_collateral(

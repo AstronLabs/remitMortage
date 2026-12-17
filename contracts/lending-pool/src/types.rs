@@ -852,6 +852,9 @@ pub enum PoolExtKey {
     /// tranche. Checked against the tranche's own deposited capital before
     /// `migrate_loan_tranche` lets a loan move in. Absent means `0`.
     TrancheLoanExposure(Tranche),
+    /// A borrower-proposed collateral substitution awaiting admin approval,
+    /// keyed by loan ID. Absent means no proposal is pending.
+    PendingCollateralSubstitution(BytesN<32>),
 }
 
 /// Borrower risk tier, derived from the anchored verification score. Lower
@@ -1115,6 +1118,17 @@ pub struct LoanCollateralRecord {
     /// Does not affect the face-value amounts above — only how much of that
     /// face value counts toward meeting `min_collateral_ratio_bps`.
     pub asset_class: Symbol,
+}
+
+/// A borrower-proposed replacement for a loan's collateral, awaiting admin
+/// approval (see `propose_collateral_substitution`).
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct PendingCollateralSubstitution {
+    /// Replacement collateral amount, at face value.
+    pub new_amount: i128,
+    /// Replacement collateral's asset class.
+    pub new_asset_class: Symbol,
 }
 
 /// A locked payoff quote: the exact amount that settles the loan if paid
