@@ -132,6 +132,11 @@ pub enum PoolError {
     /// admin-set cooldown has not elapsed. The end of the cooldown is
     /// available from `get_loan_request_cooldown_end`.
     LoanRequestCooldownActive = 68,
+    /// A cross-contract dependency's reported `version()` is outside the
+    /// admin's configured compatible range, or it didn't respond with a
+    /// version at all. Checked when the dependency's address is configured
+    /// (`set_price_oracle`, `set_verification_registry`).
+    DependencyVersionIncompatible = 69,
 }
 
 #[contracterror]
@@ -149,6 +154,9 @@ pub enum LoanAssumptionError {
     AssumptionFeeCapExceeded = 8,
     /// The pool has not been initialized.
     NotInitialized = 9,
+    /// An admin must call `approve_loan_assumption` before this request can
+    /// be finalized with `assume_loan`.
+    NotApproved = 10,
 }
 
 /// Errors returned by `repay_batch`. Kept apart from [`PoolError`] because
@@ -178,6 +186,27 @@ pub enum BatchRepayError {
     /// An entry was refused for another reason, such as a late-payment
     /// penalty it does not cover or the daily repayment cap.
     EntryRejected = 10,
+}
+
+/// Errors returned by the withdrawal exit queue (`request_withdrawal`,
+/// `claim_queued_withdrawal`, `cancel_withdrawal_request`). Kept apart from
+/// [`PoolError`] because that enum is at Soroban's 50-variant ceiling.
+#[contracterror]
+#[derive(Copy, Clone, Debug, Eq, PartialEq, PartialOrd, Ord)]
+#[repr(u32)]
+pub enum WithdrawalQueueError {
+    /// Amount must be greater than zero.
+    InvalidAmount = 1,
+    /// This investor already has a request in the queue.
+    AlreadyQueued = 2,
+    /// This investor has no request in the queue.
+    NotQueued = 3,
+    /// Another request is ahead of this one; it must be served first.
+    NotAtFrontOfQueue = 4,
+    /// Liquidity is still insufficient to serve the request at the front of the queue.
+    InsufficientLiquidity = 5,
+    /// The underlying `withdraw` call failed (eligibility, lockup, fee or another check).
+    WithdrawFailed = 6,
 }
 
 /// Errors returned by `adjust_loan_rate`. Kept apart from [`PoolError`]

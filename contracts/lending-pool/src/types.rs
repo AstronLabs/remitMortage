@@ -827,6 +827,22 @@ pub enum PoolExtKey {
     /// Ledger timestamp (seconds) of a borrower's most recent rejected or
     /// cancelled loan request. Cleared by `clear_loan_request_cooldown`.
     LastRequestEndedAt(Address),
+    /// Admin approval flag for a pending loan assumption request, keyed by
+    /// loan ID. Set by `approve_loan_assumption`; `assume_loan` requires this
+    /// to be set before it will transfer the loan. Cleared when the
+    /// assumption completes or is cancelled.
+    LoanAssumptionApproved(BytesN<32>),
+    /// Pool-wide FIFO queue of withdrawal requests submitted while liquid
+    /// funds were insufficient to serve them immediately. Oldest entry is
+    /// at the front (index 0). Absent means an empty queue.
+    WithdrawalQueue,
+    /// Admin-configured compatible version range for the price oracle
+    /// dependency. Absent means no compatibility check is enforced.
+    OracleVersionRange,
+    /// Admin-configured compatible version range for the
+    /// verification-registry dependency. Absent means no compatibility
+    /// check is enforced.
+    VerificationRegistryVersionRange,
 }
 
 /// Borrower risk tier, derived from the anchored verification score. Lower
@@ -995,6 +1011,32 @@ pub struct DepositGraceLot {
     pub amount: i128,
     /// Ledger sequence at which this lot becomes eligible for withdrawal.
     pub unlock_ledger: u32,
+}
+
+/// A withdrawal request queued because liquid funds were insufficient to
+/// serve it immediately. Entries are stored in strict submission order in
+/// the pool-wide `PoolExtKey::WithdrawalQueue` list; only the entry at the
+/// front can be claimed.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct QueuedWithdrawal {
+    /// The investor who submitted the request.
+    pub investor: Address,
+    /// Amount requested (token stroops).
+    pub amount: i128,
+    /// Ledger sequence at which the request was submitted.
+    pub queued_at_ledger: u32,
+}
+
+/// Admin-configured compatible version range `[min, max]` (inclusive) a
+/// cross-contract dependency must report via its own `version()` function.
+/// Checked when the dependency's address is configured (see
+/// `set_price_oracle` / `set_verification_registry`).
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct VersionRange {
+    pub min: u32,
+    pub max: u32,
 }
 
 /// Terms a loan was originated with, latched at creation and never changed

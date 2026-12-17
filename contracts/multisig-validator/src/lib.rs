@@ -15,8 +15,8 @@ mod types;
 
 pub use crate::errors::ValidatorError;
 pub use crate::types::{
-    Action, AdminMultisigConfig, DataKey, DecayConfig, MultisigConfig, Proposal, ProposalState,
-    Signer, SignerVoteRecord, SlashingConfig, TimelockConfig,
+    Action, AdminMultisigConfig, DataKey, DecayConfig, MultisigConfig, PendingThresholdChange,
+    Proposal, ProposalState, Signer, SignerVoteRecord, SlashingConfig, TimelockConfig,
 };
 
 use soroban_sdk::{contract, contractimpl, symbol_short, Address, BytesN, Env, Vec};
@@ -39,6 +39,16 @@ const DEFAULT_PROPOSAL_EXPIRY_LEDGERS: u32 = 518_400;
 /// Compact default used in tests so expiry can be crossed with small ledger advances.
 #[cfg(test)]
 const DEFAULT_PROPOSAL_EXPIRY_LEDGERS: u32 = 1_000;
+
+/// Mandatory delay between proposing and applying a change to the
+/// admin-managed threshold (issue #1076), so signers have a window to
+/// notice a weakened threshold before it takes effect. At ~5 seconds per
+/// ledger this is approximately one day in production; tests use a much
+/// smaller value so the delay can be crossed with small ledger advances.
+#[cfg(not(test))]
+const THRESHOLD_CHANGE_DELAY_LEDGERS: u32 = 17_280;
+#[cfg(test)]
+const THRESHOLD_CHANGE_DELAY_LEDGERS: u32 = 100;
 
 /// Maximum number of actions a single atomic multi-action proposal may carry.
 /// Bounds the per-execution event-emission and duplicate-check work, both of
@@ -678,24 +688,92 @@ impl MultisigValidator {
         Ok(())
     }
 
-    /// Update the required signature threshold. Requires the admin's signature.
-    /// Rejects a threshold of 0 or one that exceeds the number of active
-    /// signers (`InvalidThreshold`).
+    /// Propose, then later apply, a change to the required signature
+    /// threshold. Requires the admin's signature both times. Rejects a
+    /// threshold of 0 or one that exceeds the number of active signers
+    /// (`InvalidThreshold`) at propose time.
+    ///
+    /// Timelocked: the first call (no change pending) queues `threshold`
+    /// and emits `thr_prop` carrying the current and proposed threshold; a
+    /// later call once the delay has elapsed applies the queued value and
+    /// emits `thr_set` — the `threshold` argument on that second call is
+    /// ignored, since the queued value is what takes effect; a call in
+    /// between returns `TimelockNotElapsed`.
     pub fn set_threshold(env: Env, threshold: u32) -> Result<(), ValidatorError> {
         Self::require_admin(&env)?;
-
-        let mut config = Self::read_admin_config(&env)?;
+        let config = Self::read_admin_config(&env)?;
         if threshold == 0 || threshold > config.signers.len() {
             return Err(ValidatorError::InvalidThreshold);
         }
-        config.threshold = threshold;
-        Self::write_admin_config(&env, &config);
+
+        let now = env.ledger().sequence();
+        let pending: Option<PendingThresholdChange> = env
+            .storage()
+            .persistent()
+            .get(&DataKey::PendingThresholdChange);
+
+        match pending {
+            None => {
+                let proposal = PendingThresholdChange {
+                    threshold,
+                    execute_after: now.saturating_add(THRESHOLD_CHANGE_DELAY_LEDGERS),
+                };
+                env.storage()
+                    .persistent()
+                    .set(&DataKey::PendingThresholdChange, &proposal);
+                Self::bump_instance(&env);
+                env.events().publish(
+                    (symbol_short!("thr_prop"),),
+                    (config.threshold, proposal.threshold, proposal.execute_after),
+                );
+            }
+            Some(pending) => {
+                if now < pending.execute_after {
+                    return Err(ValidatorError::TimelockNotElapsed);
+                }
+                let mut config = config;
+                let old = config.threshold;
+                config.threshold = pending.threshold;
+                env.storage()
+                    .persistent()
+                    .remove(&DataKey::PendingThresholdChange);
+                Self::write_admin_config(&env, &config);
+                env.events()
+                    .publish((symbol_short!("thr_set"),), (old, pending.threshold));
+            }
+        }
         Ok(())
     }
 
     /// Update the required quorum signature threshold. Requires admin signature.
+    /// Subject to the same propose-then-apply timelock as `set_threshold`.
     pub fn set_quorum_threshold(env: Env, threshold: u32) -> Result<(), ValidatorError> {
         Self::set_threshold(env, threshold)
+    }
+
+    /// Discard a queued threshold change before it applies. A no-op when
+    /// nothing is pending. Requires the admin's signature.
+    pub fn cancel_threshold_change(env: Env) -> Result<(), ValidatorError> {
+        Self::require_admin(&env)?;
+        if env
+            .storage()
+            .persistent()
+            .has(&DataKey::PendingThresholdChange)
+        {
+            env.storage()
+                .persistent()
+                .remove(&DataKey::PendingThresholdChange);
+            Self::bump_instance(&env);
+            env.events().publish((symbol_short!("thr_canc"),), ());
+        }
+        Ok(())
+    }
+
+    /// Returns the queued threshold change, if one is pending.
+    pub fn get_pending_threshold_change(env: Env) -> Option<PendingThresholdChange> {
+        env.storage()
+            .persistent()
+            .get(&DataKey::PendingThresholdChange)
     }
 
     /// Add an address to the admin-managed signer set. Requires the admin's

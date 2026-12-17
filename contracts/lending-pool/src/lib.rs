@@ -33,6 +33,12 @@ mod test_loan_assumption;
 mod test_credit_line;
 
 #[cfg(test)]
+mod test_withdrawal_queue;
+
+#[cfg(test)]
+mod test_dependency_version_check;
+
+#[cfg(test)]
 mod test_support;
 
 #[cfg(test)]
@@ -143,8 +149,8 @@ pub use crate::types::{
     LoanPortabilitySnapshot, LoanRecord, LoanStatus, LoanSummary, LoanSummaryPage, LockupTier,
     PauseGroup, PayoffQuote, PendingCapChange, PendingHaircutChange, PendingRateCurveChange,
     PendingUpgradeRecord, PendingWindDown, PoolConfig, PoolExtKey, PoolHealth, ProofOfReserves,
-    RepaymentAssetRecord, RepaymentSchedule, RestructureProposal, RiskTier, ScheduleView, Tranche,
-    TrancheInfo, WindDownStatus, YieldMode,
+    QueuedWithdrawal, RepaymentAssetRecord, RepaymentSchedule, RestructureProposal, RiskTier,
+    ScheduleView, Tranche, TrancheInfo, VersionRange, WindDownStatus, YieldMode,
 };
 use soroban_sdk::xdr::ToXdr;
 use soroban_sdk::{
@@ -3734,14 +3740,40 @@ impl LendingPoolContract {
             .unwrap_or(0)
     }
 
+    /// Reads a cross-contract dependency's `version()` and checks it against
+    /// `range`. Fails clearly — rather than letting a mismatched or
+    /// unresponsive dependency be used silently — when the call doesn't
+    /// return a version, or the version falls outside the configured range.
+    fn check_dependency_version(
+        env: &Env,
+        dependency: &Address,
+        range: &VersionRange,
+    ) -> Result<(), PoolError> {
+        match env.try_invoke_contract::<u32, soroban_sdk::Error>(
+            dependency,
+            &Symbol::new(env, "version"),
+            Vec::new(env),
+        ) {
+            Ok(Ok(version)) if version >= range.min && version <= range.max => Ok(()),
+            _ => Err(PoolError::DependencyVersionIncompatible),
+        }
+    }
+
     /// Set the price oracle contract used to value collateral for the
     /// loan-to-value limit. Admin-only.
     ///
     /// The oracle must expose `get_price() -> i128`, a fixed-point price with
-    /// 7 decimals for one unit of collateral in pool-token terms.
+    /// 7 decimals for one unit of collateral in pool-token terms. When a
+    /// compatible version range is configured (`set_oracle_version_range`),
+    /// the new address's `version()` must fall inside it or the call fails
+    /// with `DependencyVersionIncompatible` instead of silently swapping in
+    /// a possibly-incompatible oracle.
     pub fn set_price_oracle(env: Env, oracle: Address) -> Result<(), PoolError> {
         let config = Self::read_config(&env)?;
         Self::authorize_admin_action(&env, &config.admin, "set_price_oracle");
+        if let Some(range) = Self::read_oracle_version_range(&env) {
+            Self::check_dependency_version(&env, &oracle, &range)?;
+        }
         env.storage().instance().set(&PoolExtKey::PriceOracle, &oracle);
         env.storage()
             .instance()
@@ -3753,6 +3785,35 @@ impl LendingPoolContract {
     /// The price oracle used for the loan-to-value limit, if one is set.
     pub fn get_price_oracle(env: Env) -> Option<Address> {
         env.storage().instance().get(&PoolExtKey::PriceOracle)
+    }
+
+    fn read_oracle_version_range(env: &Env) -> Option<VersionRange> {
+        env.storage().instance().get(&PoolExtKey::OracleVersionRange)
+    }
+
+    /// Sets the compatible version range `[min, max]` (inclusive) the price
+    /// oracle's own `version()` must fall inside for `set_price_oracle` to
+    /// accept it. Admin-only. Can be updated at any time, with no redeploy,
+    /// as the oracle's version evolves.
+    pub fn set_oracle_version_range(env: Env, min: u32, max: u32) -> Result<(), PoolError> {
+        let config = Self::read_config(&env)?;
+        Self::authorize_admin_action(&env, &config.admin, "set_oracle_version_range");
+        if min > max {
+            return Err(PoolError::InvalidAmount);
+        }
+        env.storage()
+            .instance()
+            .set(&PoolExtKey::OracleVersionRange, &VersionRange { min, max });
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+        Ok(())
+    }
+
+    /// The configured compatible version range for the price oracle
+    /// dependency, if one has been set.
+    pub fn get_oracle_version_range(env: Env) -> Option<VersionRange> {
+        Self::read_oracle_version_range(&env)
     }
 
     /// Admin approves a pending loan request (defaults to zero interest-only months).
@@ -6764,6 +6825,163 @@ impl LendingPoolContract {
         }) // non_reentrant
     }
 
+    // ── FIFO Withdrawal Exit Queue ─────────────────────────────────────────
+    // When pool liquidity cannot cover a withdrawal immediately, the request
+    // is recorded in a pool-wide queue in strict submission order. Only the
+    // entry at the front of the queue can be claimed, and only once
+    // liquidity covers it, so requests are always served in the order they
+    // were submitted. Claiming reuses `withdraw`'s full accounting (fees,
+    // lockups, debt balances), so a claimed request is accounted for exactly
+    // like a direct withdrawal.
+
+    fn read_withdrawal_queue(env: &Env) -> Vec<QueuedWithdrawal> {
+        env.storage()
+            .persistent()
+            .get(&PoolExtKey::WithdrawalQueue)
+            .unwrap_or_else(|| Vec::new(env))
+    }
+
+    fn set_withdrawal_queue(env: &Env, queue: &Vec<QueuedWithdrawal>) {
+        if queue.is_empty() {
+            env.storage().persistent().remove(&PoolExtKey::WithdrawalQueue);
+        } else {
+            env.storage()
+                .persistent()
+                .set(&PoolExtKey::WithdrawalQueue, queue);
+        }
+    }
+
+    /// Available liquidity for new withdrawals: total liquidity minus
+    /// capital already committed to active loans.
+    fn available_liquidity(env: &Env) -> i128 {
+        Self::read_total_liquidity(env) - Self::read_active_commitments(env)
+    }
+
+    /// Zero-based position of `investor`'s request in the withdrawal queue,
+    /// or `None` if they have no queued request.
+    fn withdrawal_queue_position(env: &Env, investor: &Address) -> Option<u32> {
+        let queue = Self::read_withdrawal_queue(env);
+        let mut idx: u32 = 0;
+        for entry in queue.iter() {
+            if &entry.investor == investor {
+                return Some(idx);
+            }
+            idx += 1;
+        }
+        None
+    }
+
+    /// Removes and returns `investor`'s entry from the withdrawal queue,
+    /// wherever it sits, preserving the relative order of the rest.
+    fn remove_from_withdrawal_queue(env: &Env, investor: &Address) -> Option<QueuedWithdrawal> {
+        let queue = Self::read_withdrawal_queue(env);
+        let mut remaining = Vec::new(env);
+        let mut removed: Option<QueuedWithdrawal> = None;
+        for entry in queue.iter() {
+            if removed.is_none() && &entry.investor == investor {
+                removed = Some(entry);
+            } else {
+                remaining.push_back(entry);
+            }
+        }
+        Self::set_withdrawal_queue(env, &remaining);
+        removed
+    }
+
+    /// Requests a withdrawal of `amount` for `investor`. Served immediately
+    /// (through `withdraw`, with its full fee/lockup/eligibility checks)
+    /// when pool liquidity already covers it; otherwise the request is
+    /// queued in submission order for a later `claim_queued_withdrawal`.
+    /// Returns `true` if served immediately, `false` if queued.
+    pub fn request_withdrawal(
+        env: Env,
+        investor: Address,
+        amount: i128,
+    ) -> Result<bool, WithdrawalQueueError> {
+        investor.require_auth();
+        if amount <= 0 {
+            return Err(WithdrawalQueueError::InvalidAmount);
+        }
+        let mut queue = Self::read_withdrawal_queue(&env);
+        for entry in queue.iter() {
+            if entry.investor == investor {
+                return Err(WithdrawalQueueError::AlreadyQueued);
+            }
+        }
+
+        // Only serve immediately when nobody is already waiting: if the
+        // queue is non-empty, a new request must wait its turn behind them
+        // even when liquidity would otherwise cover it right now — serving
+        // it ahead of an earlier, still-unfulfilled request would be exactly
+        // the out-of-order behavior this queue exists to prevent.
+        if queue.is_empty() && Self::available_liquidity(&env) >= amount {
+            Self::withdraw(env.clone(), investor, amount)
+                .map_err(|_| WithdrawalQueueError::WithdrawFailed)?;
+            return Ok(true);
+        }
+
+        queue.push_back(QueuedWithdrawal {
+            investor: investor.clone(),
+            amount,
+            queued_at_ledger: env.ledger().sequence(),
+        });
+        Self::set_withdrawal_queue(&env, &queue);
+        emit_event(&env, 1, (symbol_short!("wd_queued"),), (investor, amount));
+        Ok(false)
+    }
+
+    /// Claims a queued withdrawal once it is at the front of the queue and
+    /// liquidity now covers it. Must be called by the investor who
+    /// submitted the request; moves funds through `withdraw`.
+    pub fn claim_queued_withdrawal(env: Env, investor: Address) -> Result<(), WithdrawalQueueError> {
+        investor.require_auth();
+        let queue = Self::read_withdrawal_queue(&env);
+        if queue.is_empty() {
+            return Err(WithdrawalQueueError::NotQueued);
+        }
+        let front = queue.iter().next().unwrap();
+        if front.investor != investor {
+            return Err(if Self::withdrawal_queue_position(&env, &investor).is_some() {
+                WithdrawalQueueError::NotAtFrontOfQueue
+            } else {
+                WithdrawalQueueError::NotQueued
+            });
+        }
+
+        if Self::available_liquidity(&env) < front.amount {
+            return Err(WithdrawalQueueError::InsufficientLiquidity);
+        }
+
+        Self::remove_from_withdrawal_queue(&env, &investor);
+        Self::withdraw(env.clone(), investor.clone(), front.amount)
+            .map_err(|_| WithdrawalQueueError::WithdrawFailed)?;
+        emit_event(&env, 1, (symbol_short!("wd_claim"),), (investor, front.amount));
+        Ok(())
+    }
+
+    /// Cancels the caller's own still-queued withdrawal request, wherever it
+    /// sits in the queue.
+    pub fn cancel_withdrawal_request(env: Env, investor: Address) -> Result<(), WithdrawalQueueError> {
+        investor.require_auth();
+        if Self::remove_from_withdrawal_queue(&env, &investor).is_none() {
+            return Err(WithdrawalQueueError::NotQueued);
+        }
+        emit_event(&env, 1, (symbol_short!("wd_cancel"),), investor);
+        Ok(())
+    }
+
+    /// Zero-based position of `investor`'s request in the withdrawal queue,
+    /// or `None` if they have no queued request. Position `0` means next in
+    /// line to claim once liquidity covers it.
+    pub fn get_withdrawal_queue_position(env: Env, investor: Address) -> Option<u32> {
+        Self::withdrawal_queue_position(&env, &investor)
+    }
+
+    /// Number of requests currently waiting in the withdrawal queue.
+    pub fn get_withdrawal_queue_len(env: Env) -> u32 {
+        Self::read_withdrawal_queue(&env).len()
+    }
+
     /// Investor claims their proportional share of repaid interest.
     pub fn claim_yield(env: Env, investor: Address) -> Result<i128, PoolError> {
         Self::check_not_paused(&env)?;
@@ -7930,6 +8148,10 @@ impl LendingPoolContract {
         let config = Self::read_config(&env)?;
         Self::authorize_admin_action(&env, &config.admin, "set_verification_registry");
 
+        if let Some(range) = Self::read_verification_registry_version_range(&env) {
+            Self::check_dependency_version(&env, &registry, &range)?;
+        }
+
         env.storage()
             .instance()
             .set(&DataKey::VerificationRegistry, &registry);
@@ -7946,6 +8168,42 @@ impl LendingPoolContract {
     /// dynamic interest rate resolution from verification scores is disabled.
     pub fn get_verification_registry(env: Env) -> Option<Address> {
         Self::read_verification_registry(&env)
+    }
+
+    fn read_verification_registry_version_range(env: &Env) -> Option<VersionRange> {
+        env.storage()
+            .instance()
+            .get(&PoolExtKey::VerificationRegistryVersionRange)
+    }
+
+    /// Sets the compatible version range `[min, max]` (inclusive) the
+    /// verification-registry's own `version()` must fall inside for
+    /// `set_verification_registry` to accept it. Admin-only. Can be updated
+    /// at any time, with no redeploy, as the registry's version evolves.
+    pub fn set_verification_registry_version_range(
+        env: Env,
+        min: u32,
+        max: u32,
+    ) -> Result<(), PoolError> {
+        let config = Self::read_config(&env)?;
+        Self::authorize_admin_action(&env, &config.admin, "set_verification_registry_version_range");
+        if min > max {
+            return Err(PoolError::InvalidAmount);
+        }
+        env.storage().instance().set(
+            &PoolExtKey::VerificationRegistryVersionRange,
+            &VersionRange { min, max },
+        );
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+        Ok(())
+    }
+
+    /// The configured compatible version range for the verification-registry
+    /// dependency, if one has been set.
+    pub fn get_verification_registry_version_range(env: Env) -> Option<VersionRange> {
+        Self::read_verification_registry_version_range(&env)
     }
 
     // ── Loan Assumption Transfer (#561) ───────────────────────────────────
@@ -8013,6 +8271,15 @@ impl LendingPoolContract {
             return Err(LoanAssumptionError::AssumptionNotAuthorized);
         }
 
+        if !env
+            .storage()
+            .persistent()
+            .get(&PoolExtKey::LoanAssumptionApproved(loan_id.clone()))
+            .unwrap_or(false)
+        {
+            return Err(LoanAssumptionError::NotApproved);
+        }
+
         // Dual authorization enforcement
         loan.borrower.require_auth();
         new_borrower.require_auth();
@@ -8049,10 +8316,38 @@ impl LendingPoolContract {
         loan.borrower = new_borrower;
         Self::set_loan(&env, &loan_id, &loan);
 
-        // Remove pending assumption request
+        // Remove pending assumption request and its admin approval flag
         env.storage()
             .persistent()
-            .remove(&DataKey::LoanAssumption(loan_id));
+            .remove(&DataKey::LoanAssumption(loan_id.clone()));
+        env.storage()
+            .persistent()
+            .remove(&PoolExtKey::LoanAssumptionApproved(loan_id));
+        Ok(())
+    }
+
+    /// Admin approves a pending loan assumption request, allowing
+    /// `assume_loan` to finalize it. Must be called after
+    /// `request_loan_assumption` and before `assume_loan`.
+    pub fn approve_loan_assumption(
+        env: Env,
+        loan_id: BytesN<32>,
+    ) -> Result<(), LoanAssumptionError> {
+        Self::check_not_paused(&env).map_err(|_| LoanAssumptionError::ContractPaused)?;
+        let config = Self::read_config(&env).map_err(|_| LoanAssumptionError::NotInitialized)?;
+        Self::authorize_admin_action(&env, &config.admin, "approve_loan_assumption");
+
+        if !env
+            .storage()
+            .persistent()
+            .has(&DataKey::LoanAssumption(loan_id.clone()))
+        {
+            return Err(LoanAssumptionError::AssumptionNotFound);
+        }
+
+        env.storage()
+            .persistent()
+            .set(&PoolExtKey::LoanAssumptionApproved(loan_id), &true);
         Ok(())
     }
 
@@ -8121,7 +8416,10 @@ impl LendingPoolContract {
 
         env.storage()
             .persistent()
-            .remove(&DataKey::LoanAssumption(loan_id));
+            .remove(&DataKey::LoanAssumption(loan_id.clone()));
+        env.storage()
+            .persistent()
+            .remove(&PoolExtKey::LoanAssumptionApproved(loan_id));
         Ok(())
     }
 

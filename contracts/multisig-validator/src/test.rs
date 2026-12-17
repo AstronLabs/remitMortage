@@ -484,8 +484,87 @@ fn test_set_threshold_success() {
     let env = Env::default();
     env.mock_all_auths();
     let (_admin, _signers, client) = setup_admin(&env);
+
+    // First call only proposes the change; it does not take effect yet.
+    client.set_threshold(&3u32);
+    assert_eq!(client.get_signer_config().threshold, 2u32);
+
+    env.ledger()
+        .set_sequence_number(env.ledger().sequence() + THRESHOLD_CHANGE_DELAY_LEDGERS);
+
+    // Second call, once the delay has elapsed, applies it.
     client.set_threshold(&3u32);
     assert_eq!(client.get_signer_config().threshold, 3u32);
+}
+
+#[test]
+fn test_set_threshold_proposes_with_an_event_and_takes_no_immediate_effect() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (_admin, _signers, client) = setup_admin(&env);
+
+    client.set_threshold(&3u32);
+    assert_eq!(client.get_signer_config().threshold, 2u32);
+
+    let pending = client.get_pending_threshold_change().unwrap();
+    assert_eq!(pending.threshold, 3u32);
+
+    let events = env.events().all();
+    let (_, topics, data) = events.get(events.len() - 1).unwrap();
+    assert_eq!(
+        Symbol::try_from_val(&env, &topics.get(0).unwrap()).unwrap(),
+        symbol_short!("thr_prop")
+    );
+    let (current, proposed, _execute_after): (u32, u32, u32) =
+        TryFromVal::try_from_val(&env, &data).unwrap();
+    assert_eq!(current, 2u32);
+    assert_eq!(proposed, 3u32);
+}
+
+#[test]
+fn test_set_threshold_fails_early_before_the_delay_elapses() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (_admin, _signers, client) = setup_admin(&env);
+
+    client.set_threshold(&3u32);
+    env.ledger()
+        .set_sequence_number(env.ledger().sequence() + THRESHOLD_CHANGE_DELAY_LEDGERS - 1);
+
+    let res = client.try_set_threshold(&3u32);
+    assert_eq!(res, Err(Ok(ValidatorError::TimelockNotElapsed)));
+    assert_eq!(client.get_signer_config().threshold, 2u32);
+}
+
+#[test]
+fn test_cancel_threshold_change_during_the_delay() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (_admin, _signers, client) = setup_admin(&env);
+
+    client.set_threshold(&3u32);
+    assert!(client.get_pending_threshold_change().is_some());
+
+    client.cancel_threshold_change();
+    assert!(client.get_pending_threshold_change().is_none());
+
+    // Even once the delay would have elapsed, there's nothing left to apply.
+    env.ledger()
+        .set_sequence_number(env.ledger().sequence() + THRESHOLD_CHANGE_DELAY_LEDGERS);
+    let res = client.try_set_threshold(&3u32);
+    // This call proposes a brand new change (the old one was discarded), so
+    // it does not take effect immediately either.
+    assert!(res.is_ok());
+    assert_eq!(client.get_signer_config().threshold, 2u32);
+}
+
+#[test]
+fn test_cancel_threshold_change_is_a_no_op_when_nothing_is_pending() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (_admin, _signers, client) = setup_admin(&env);
+    client.cancel_threshold_change();
+    assert!(client.get_pending_threshold_change().is_none());
 }
 
 #[test]
@@ -595,7 +674,10 @@ fn test_set_quorum_threshold_success() {
     let config = client.get_signer_config();
     assert_eq!(config.threshold, 2u32);
 
-    // Update threshold to 3
+    // Propose, then apply once the delay elapses.
+    client.set_quorum_threshold(&3u32);
+    env.ledger()
+        .set_sequence_number(env.ledger().sequence() + THRESHOLD_CHANGE_DELAY_LEDGERS);
     client.set_quorum_threshold(&3u32);
     let updated = client.get_signer_config();
     assert_eq!(updated.threshold, 3u32);
@@ -607,7 +689,10 @@ fn test_set_quorum_threshold_blocks_below_threshold() {
     env.mock_all_auths();
     let (_admin, signers, client) = setup_admin(&env);
 
-    // Set threshold to 3 (max with 3 signers)
+    // Set threshold to 3 (max with 3 signers); propose then apply.
+    client.set_quorum_threshold(&3u32);
+    env.ledger()
+        .set_sequence_number(env.ledger().sequence() + THRESHOLD_CHANGE_DELAY_LEDGERS);
     client.set_quorum_threshold(&3u32);
 
     // Try to present only 2 signatures -> should fail
@@ -643,7 +728,10 @@ fn test_quorum_threshold_update_enforces_new_requirement() {
     let two_sigs: Vec<Address> = vec![&env, signers.get_unchecked(0), signers.get_unchecked(1)];
     assert!(client.verify_signatures(&two_sigs));
 
-    // Raise the quorum threshold to require all 3 signers.
+    // Raise the quorum threshold to require all 3 signers; propose then apply.
+    client.set_quorum_threshold(&3u32);
+    env.ledger()
+        .set_sequence_number(env.ledger().sequence() + THRESHOLD_CHANGE_DELAY_LEDGERS);
     client.set_quorum_threshold(&3u32);
 
     // Same 2 signatures should now fail under the new, stricter threshold.
