@@ -31,6 +31,9 @@ mod test_loan_assumption;
 mod test_credit_line;
 
 #[cfg(test)]
+mod test_withdrawal_queue;
+
+#[cfg(test)]
 mod test_support;
 
 #[cfg(test)]
@@ -125,7 +128,9 @@ mod test_request_cooldown;
 #[cfg(test)]
 mod test_repayment_reference;
 
-pub use crate::errors::{BatchRepayError, LoanAssumptionError, PoolError, RateAdjustmentError};
+pub use crate::errors::{
+    BatchRepayError, LoanAssumptionError, PoolError, RateAdjustmentError, WithdrawalQueueError,
+};
 use crate::events::emit_event;
 pub use crate::types::{
     AdminActionInfo, BatchDisburseItem, BatchRepayItem, BorrowRateCurve, CreditLine,
@@ -135,8 +140,8 @@ pub use crate::types::{
     LoanPortabilitySnapshot, LoanRecord, LoanStatus, LoanSummary, LoanSummaryPage, LockupTier,
     PauseGroup, PayoffQuote, PendingCapChange, PendingHaircutChange, PendingRateCurveChange,
     PendingUpgradeRecord, PendingWindDown, PoolConfig, PoolExtKey, PoolHealth, ProofOfReserves,
-    RepaymentAssetRecord, RepaymentSchedule, RestructureProposal, RiskTier, ScheduleView, Tranche,
-    TrancheInfo, WindDownStatus, YieldMode,
+    QueuedWithdrawal, RepaymentAssetRecord, RepaymentSchedule, RestructureProposal, RiskTier,
+    ScheduleView, Tranche, TrancheInfo, WindDownStatus, YieldMode,
 };
 use soroban_sdk::xdr::ToXdr;
 use soroban_sdk::{
@@ -6747,6 +6752,163 @@ impl LendingPoolContract {
 
             Ok(())
         }) // non_reentrant
+    }
+
+    // ── FIFO Withdrawal Exit Queue ─────────────────────────────────────────
+    // When pool liquidity cannot cover a withdrawal immediately, the request
+    // is recorded in a pool-wide queue in strict submission order. Only the
+    // entry at the front of the queue can be claimed, and only once
+    // liquidity covers it, so requests are always served in the order they
+    // were submitted. Claiming reuses `withdraw`'s full accounting (fees,
+    // lockups, debt balances), so a claimed request is accounted for exactly
+    // like a direct withdrawal.
+
+    fn read_withdrawal_queue(env: &Env) -> Vec<QueuedWithdrawal> {
+        env.storage()
+            .persistent()
+            .get(&PoolExtKey::WithdrawalQueue)
+            .unwrap_or_else(|| Vec::new(env))
+    }
+
+    fn set_withdrawal_queue(env: &Env, queue: &Vec<QueuedWithdrawal>) {
+        if queue.is_empty() {
+            env.storage().persistent().remove(&PoolExtKey::WithdrawalQueue);
+        } else {
+            env.storage()
+                .persistent()
+                .set(&PoolExtKey::WithdrawalQueue, queue);
+        }
+    }
+
+    /// Available liquidity for new withdrawals: total liquidity minus
+    /// capital already committed to active loans.
+    fn available_liquidity(env: &Env) -> i128 {
+        Self::read_total_liquidity(env) - Self::read_active_commitments(env)
+    }
+
+    /// Zero-based position of `investor`'s request in the withdrawal queue,
+    /// or `None` if they have no queued request.
+    fn withdrawal_queue_position(env: &Env, investor: &Address) -> Option<u32> {
+        let queue = Self::read_withdrawal_queue(env);
+        let mut idx: u32 = 0;
+        for entry in queue.iter() {
+            if &entry.investor == investor {
+                return Some(idx);
+            }
+            idx += 1;
+        }
+        None
+    }
+
+    /// Removes and returns `investor`'s entry from the withdrawal queue,
+    /// wherever it sits, preserving the relative order of the rest.
+    fn remove_from_withdrawal_queue(env: &Env, investor: &Address) -> Option<QueuedWithdrawal> {
+        let queue = Self::read_withdrawal_queue(env);
+        let mut remaining = Vec::new(env);
+        let mut removed: Option<QueuedWithdrawal> = None;
+        for entry in queue.iter() {
+            if removed.is_none() && &entry.investor == investor {
+                removed = Some(entry);
+            } else {
+                remaining.push_back(entry);
+            }
+        }
+        Self::set_withdrawal_queue(env, &remaining);
+        removed
+    }
+
+    /// Requests a withdrawal of `amount` for `investor`. Served immediately
+    /// (through `withdraw`, with its full fee/lockup/eligibility checks)
+    /// when pool liquidity already covers it; otherwise the request is
+    /// queued in submission order for a later `claim_queued_withdrawal`.
+    /// Returns `true` if served immediately, `false` if queued.
+    pub fn request_withdrawal(
+        env: Env,
+        investor: Address,
+        amount: i128,
+    ) -> Result<bool, WithdrawalQueueError> {
+        investor.require_auth();
+        if amount <= 0 {
+            return Err(WithdrawalQueueError::InvalidAmount);
+        }
+        let mut queue = Self::read_withdrawal_queue(&env);
+        for entry in queue.iter() {
+            if entry.investor == investor {
+                return Err(WithdrawalQueueError::AlreadyQueued);
+            }
+        }
+
+        // Only serve immediately when nobody is already waiting: if the
+        // queue is non-empty, a new request must wait its turn behind them
+        // even when liquidity would otherwise cover it right now — serving
+        // it ahead of an earlier, still-unfulfilled request would be exactly
+        // the out-of-order behavior this queue exists to prevent.
+        if queue.is_empty() && Self::available_liquidity(&env) >= amount {
+            Self::withdraw(env.clone(), investor, amount)
+                .map_err(|_| WithdrawalQueueError::WithdrawFailed)?;
+            return Ok(true);
+        }
+
+        queue.push_back(QueuedWithdrawal {
+            investor: investor.clone(),
+            amount,
+            queued_at_ledger: env.ledger().sequence(),
+        });
+        Self::set_withdrawal_queue(&env, &queue);
+        emit_event(&env, 1, (symbol_short!("wd_queued"),), (investor, amount));
+        Ok(false)
+    }
+
+    /// Claims a queued withdrawal once it is at the front of the queue and
+    /// liquidity now covers it. Must be called by the investor who
+    /// submitted the request; moves funds through `withdraw`.
+    pub fn claim_queued_withdrawal(env: Env, investor: Address) -> Result<(), WithdrawalQueueError> {
+        investor.require_auth();
+        let queue = Self::read_withdrawal_queue(&env);
+        if queue.is_empty() {
+            return Err(WithdrawalQueueError::NotQueued);
+        }
+        let front = queue.iter().next().unwrap();
+        if front.investor != investor {
+            return Err(if Self::withdrawal_queue_position(&env, &investor).is_some() {
+                WithdrawalQueueError::NotAtFrontOfQueue
+            } else {
+                WithdrawalQueueError::NotQueued
+            });
+        }
+
+        if Self::available_liquidity(&env) < front.amount {
+            return Err(WithdrawalQueueError::InsufficientLiquidity);
+        }
+
+        Self::remove_from_withdrawal_queue(&env, &investor);
+        Self::withdraw(env.clone(), investor.clone(), front.amount)
+            .map_err(|_| WithdrawalQueueError::WithdrawFailed)?;
+        emit_event(&env, 1, (symbol_short!("wd_claim"),), (investor, front.amount));
+        Ok(())
+    }
+
+    /// Cancels the caller's own still-queued withdrawal request, wherever it
+    /// sits in the queue.
+    pub fn cancel_withdrawal_request(env: Env, investor: Address) -> Result<(), WithdrawalQueueError> {
+        investor.require_auth();
+        if Self::remove_from_withdrawal_queue(&env, &investor).is_none() {
+            return Err(WithdrawalQueueError::NotQueued);
+        }
+        emit_event(&env, 1, (symbol_short!("wd_cancel"),), investor);
+        Ok(())
+    }
+
+    /// Zero-based position of `investor`'s request in the withdrawal queue,
+    /// or `None` if they have no queued request. Position `0` means next in
+    /// line to claim once liquidity covers it.
+    pub fn get_withdrawal_queue_position(env: Env, investor: Address) -> Option<u32> {
+        Self::withdrawal_queue_position(&env, &investor)
+    }
+
+    /// Number of requests currently waiting in the withdrawal queue.
+    pub fn get_withdrawal_queue_len(env: Env) -> u32 {
+        Self::read_withdrawal_queue(&env).len()
     }
 
     /// Investor claims their proportional share of repaid interest.

@@ -183,6 +183,27 @@ pub enum BatchRepayError {
     EntryRejected = 10,
 }
 
+/// Errors returned by the withdrawal exit queue (`request_withdrawal`,
+/// `claim_queued_withdrawal`, `cancel_withdrawal_request`). Kept apart from
+/// [`PoolError`] because that enum is at Soroban's 50-variant ceiling.
+#[contracterror]
+#[derive(Copy, Clone, Debug, Eq, PartialEq, PartialOrd, Ord)]
+#[repr(u32)]
+pub enum WithdrawalQueueError {
+    /// Amount must be greater than zero.
+    InvalidAmount = 1,
+    /// This investor already has a request in the queue.
+    AlreadyQueued = 2,
+    /// This investor has no request in the queue.
+    NotQueued = 3,
+    /// Another request is ahead of this one; it must be served first.
+    NotAtFrontOfQueue = 4,
+    /// Liquidity is still insufficient to serve the request at the front of the queue.
+    InsufficientLiquidity = 5,
+    /// The underlying `withdraw` call failed (eligibility, lockup, fee or another check).
+    WithdrawFailed = 6,
+}
+
 /// Errors returned by `adjust_loan_rate`. Kept apart from [`PoolError`]
 /// because that enum is at Soroban's 50-variant ceiling.
 #[contracterror]

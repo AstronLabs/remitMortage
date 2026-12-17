@@ -832,6 +832,10 @@ pub enum PoolExtKey {
     /// to be set before it will transfer the loan. Cleared when the
     /// assumption completes or is cancelled.
     LoanAssumptionApproved(BytesN<32>),
+    /// Pool-wide FIFO queue of withdrawal requests submitted while liquid
+    /// funds were insufficient to serve them immediately. Oldest entry is
+    /// at the front (index 0). Absent means an empty queue.
+    WithdrawalQueue,
 }
 
 /// Borrower risk tier, derived from the anchored verification score. Lower
@@ -1000,6 +1004,21 @@ pub struct DepositGraceLot {
     pub amount: i128,
     /// Ledger sequence at which this lot becomes eligible for withdrawal.
     pub unlock_ledger: u32,
+}
+
+/// A withdrawal request queued because liquid funds were insufficient to
+/// serve it immediately. Entries are stored in strict submission order in
+/// the pool-wide `PoolExtKey::WithdrawalQueue` list; only the entry at the
+/// front can be claimed.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct QueuedWithdrawal {
+    /// The investor who submitted the request.
+    pub investor: Address,
+    /// Amount requested (token stroops).
+    pub amount: i128,
+    /// Ledger sequence at which the request was submitted.
+    pub queued_at_ledger: u32,
 }
 
 /// Terms a loan was originated with, latched at creation and never changed
