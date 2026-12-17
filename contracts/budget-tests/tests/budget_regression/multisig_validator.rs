@@ -137,9 +137,15 @@ fn admin_flow(rec: &mut Recorder) {
     rec.measure("multisig-validator::get_signer_config", &env, || {
         c.get_signer_config()
     });
+    // set_threshold/set_quorum_threshold are timelocked (issue #1076): the
+    // first call only proposes, so advance past the mandatory delay before
+    // the next call, which applies it, to keep this measuring a successful
+    // call rather than the `TimelockNotElapsed` rejection path.
     rec.measure("multisig-validator::set_threshold", &env, || {
         c.set_threshold(&2)
     });
+    env.ledger()
+        .set_sequence_number(env.ledger().sequence() + 17_280);
     rec.measure("multisig-validator::set_quorum_threshold", &env, || {
         c.set_quorum_threshold(&3)
     });
