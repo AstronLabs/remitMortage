@@ -1,6 +1,7 @@
 // Copyright (c) 2026 RemitMortgage Protocol Contributors
 // SPDX-License-Identifier: MIT
 
+import { rememberBody } from "./requestSigning.js";
 /**
  * Request payload size and shape limits (issue #828).
  *
@@ -269,7 +270,10 @@ export function payloadLimits(options: PayloadLimitsOptions = {}): RequestHandle
     if (!parser) {
       parser = express.json({
         limit: limits.maxBytes,
-        verify: (_req, _res, buf) => assertJsonShape(buf, limits),
+        verify: (req, _res, buf) => {
+          assertJsonShape(buf, limits);
+          rememberBody(req, buf);
+        },
       });
       parsers.set(key, parser);
     }

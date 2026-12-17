@@ -5453,6 +5453,7 @@ impl LendingPoolContract {
             loan.outstanding_debt = loan.outstanding_debt.saturating_sub(amount);
         }
 
+        // Partial payment rules: backend/docs/partial-payments.md
         // ── Yield Distribution Waterfall ──────────────────────────────
         // Determine how much of this repayment is interest (vs principal recovery).
         // Interest is distributed pro-rata across the repayment.

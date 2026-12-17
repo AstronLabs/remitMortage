@@ -60,10 +60,17 @@ jest.mock("../services/kycOcrStore.js", () => ({
   getUnconfirmedFields: jest.requireActual("../services/kycOcrStore.js").getUnconfirmedFields,
 }));
 
+jest.mock("../services/malwareScanner.js", () => ({
+  scanForMalware: async () => ({ status: "clean" }),
+}));
+jest.mock("../services/kycDocumentForensics.js", () => ({
+  analyzeAndRecordDocument: jest.fn(),
+}));
+
 // Mock kycStorage so no filesystem writes happen
 jest.mock("../services/kycStorage.js", () => ({
   storeEncryptedDocument: jest.fn(),
-  getEncryptedDocument: jest.fn(),
+  getEncryptedDocument: jest.fn(async () => ({ applicantAddress: BORROWER_ADDRESS })),
 }));
 
 // ---------------------------------------------------------------------------
@@ -187,6 +194,24 @@ describe("KYC OCR: upload extracts and stores fields", () => {
     });
   });
 
+  it("tells the applicant when the resubmission is escalated", async () => {
+    mockOcrProvider(FULL_OCR_RESULT);
+    (storeEncryptedDocument as jest.Mock).mockResolvedValueOnce({
+      documentId: DOCUMENT_ID,
+      manualReviewRequired: true,
+      status: "Under Review",
+      reviewMessage: "Your document has moved to manual review.",
+    });
+    const result = await request(app)
+      .post(`/api/kyc/${BORROWER_ADDRESS}/upload`)
+      .set("Authorization", `Bearer ${borrowerToken()}`)
+      .field("documentType", "identity")
+      .attach("document", PDF_BYTES, { filename: "id.pdf", contentType: "application/pdf" })
+      .expect(201);
+    expect(result.body.status).toBe("Under Review");
+    expect(result.body.message).toMatch(/moved to manual review/);
+  });
+
   it("extracts name, idNumber, and address from a text-layer PDF", async () => {
     mockOcrProvider(FULL_OCR_RESULT);
     (createOcrResult as jest.Mock).mockResolvedValue(ocrRecord());
@@ -194,6 +219,7 @@ describe("KYC OCR: upload extracts and stores fields", () => {
     const res = await request(app)
       .post(`/api/kyc/${BORROWER_ADDRESS}/upload`)
       .set("Authorization", `Bearer ${borrowerToken()}`)
+      .field("documentType", "identity")
       .attach("document", PDF_BYTES, { filename: "passport.pdf", contentType: "application/pdf" });
 
     expect(res.status).toBe(201);
@@ -222,6 +248,7 @@ describe("KYC OCR: upload extracts and stores fields", () => {
     const res = await request(app)
       .post(`/api/kyc/${BORROWER_ADDRESS}/upload`)
       .set("Authorization", `Bearer ${borrowerToken()}`)
+      .field("documentType", "identity")
       .attach("document", PDF_BYTES, { filename: "id.pdf", contentType: "application/pdf" });
 
     expect(res.status).toBe(201);
@@ -242,6 +269,7 @@ describe("KYC OCR: upload extracts and stores fields", () => {
     const res = await request(app)
       .post(`/api/kyc/${BORROWER_ADDRESS}/upload`)
       .set("Authorization", `Bearer ${borrowerToken()}`)
+      .field("documentType", "identity")
       .attach("document", IMAGE_BYTES, { filename: "scan.png", contentType: "image/png" });
 
     expect(res.status).toBe(201);
@@ -258,6 +286,7 @@ describe("KYC OCR: upload extracts and stores fields", () => {
     const res = await request(app)
       .post(`/api/kyc/${BORROWER_ADDRESS}/upload`)
       .set("Authorization", `Bearer ${borrowerToken()}`)
+      .field("documentType", "identity")
       .attach("document", PDF_BYTES, { filename: "passport.pdf", contentType: "application/pdf" });
 
     // Upload must still succeed — OCR store failure is non-fatal
@@ -273,6 +302,7 @@ describe("KYC OCR: upload extracts and stores fields", () => {
     await request(app)
       .post(`/api/kyc/${BORROWER_ADDRESS}/upload`)
       .set("Authorization", `Bearer ${borrowerToken()}`)
+      .field("documentType", "identity")
       .attach("document", PDF_BYTES, { filename: "passport.pdf", contentType: "application/pdf" });
 
     expect(createOcrResult).toHaveBeenCalledWith(
@@ -288,6 +318,7 @@ describe("KYC OCR: upload extracts and stores fields", () => {
     const res = await request(app)
       .post(`/api/kyc/${OTHER_ADDRESS}/upload`)
       .set("Authorization", `Bearer ${borrowerToken(BORROWER_ADDRESS)}`)
+      .field("documentType", "identity")
       .attach("document", PDF_BYTES, { filename: "passport.pdf", contentType: "application/pdf" });
 
     expect(res.status).toBe(403);
@@ -301,6 +332,7 @@ describe("KYC OCR: upload extracts and stores fields", () => {
     const res = await request(app)
       .post(`/api/kyc/${BORROWER_ADDRESS}/upload`)
       .set("Authorization", `Bearer ${borrowerToken()}`)
+      .field("documentType", "identity")
       .attach("document", Buffer.from("<script>"), { filename: "hack.html", contentType: "text/html" });
 
     expect(res.status).toBe(400);

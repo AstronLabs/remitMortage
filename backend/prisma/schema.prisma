@@ -173,7 +173,19 @@ model WorkspaceInvitation {
   @@index([status])
 }
 
+model ApplicantNote {
+  id          String    @id @default(uuid())
+  applicantId String
+  applicant   Applicant @relation(fields: [applicantId], references: [id], onDelete: Cascade)
+  author      String
+  body        String
+  createdAt   DateTime  @default(now())
+
+  @@index([applicantId, createdAt])
+}
+
 model Applicant {
+  internalNotes ApplicantNote[]
   id                 String             @id @default(uuid())
   stellarAddress     String             @unique
   verificationStatus VerificationStatus @default(PENDING)

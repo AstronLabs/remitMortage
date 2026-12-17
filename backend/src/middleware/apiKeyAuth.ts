@@ -1,6 +1,7 @@
 // Copyright (c) 2026 RemitMortgage Protocol Contributors
 // SPDX-License-Identifier: MIT
 
+import { validRequestSignature } from "./requestSigning.js";
 import { Request, Response, NextFunction } from "express";
 import { prisma } from "../services/db.js";
 
@@ -19,7 +20,7 @@ export function requireScopedApiKey(requiredScope: string) {
         where: { key: token },
       });
 
-      if (!apiKey || apiKey.revoked) {
+      if (!apiKey || apiKey.revoked || !validRequestSignature(req, apiKey)) {
         res.status(403).json({ error: "forbidden", message: "Invalid or revoked API key" });
         return;
       }
@@ -59,7 +60,7 @@ export function requireAnyApiKey() {
     try {
       const apiKey = await prisma.apiKey.findUnique({ where: { key: token } });
 
-      if (!apiKey || apiKey.revoked) {
+      if (!apiKey || apiKey.revoked || !validRequestSignature(req, apiKey)) {
         res.status(403).json({ error: "forbidden", message: "Invalid or revoked API key" });
         return;
       }

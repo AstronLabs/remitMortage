@@ -272,3 +272,25 @@ fn test_empty_batch_is_rejected() {
         BatchRepayError::EmptyBatch
     );
 }
+
+#[test]
+fn partial_application_credits_debt_and_charges_only_pro_rata_interest() {
+    let env = Env::default();
+    let (pool, payer, [id]) = pool_with_loans::<1>(&env);
+    env.as_contract(&pool.client.address, || {
+        let mut config = LendingPoolContract::read_config(&env).unwrap();
+        config.fee_switch_bps = 100;
+        env.storage().instance().set(&DataKey::Config, &config);
+    });
+
+    // At 8%, 1 stroop yields zero interest, 14 yields one, 2700 yields 200.
+    for (amount, fee) in [(1, 0), (14, 1), (2700, 2)] {
+        let before = pool.client.get_loan_info(&id);
+        let fees = pool.client.get_total_protocol_fees();
+        pool.client.repay(&payer, &id, &amount);
+        let after = pool.client.get_loan_info(&id);
+        assert_eq!(after.repaid - before.repaid, amount);
+        assert_eq!(before.outstanding_debt - after.outstanding_debt, amount);
+        assert_eq!(pool.client.get_total_protocol_fees() - fees, fee);
+    }
+}
