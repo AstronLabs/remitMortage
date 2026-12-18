@@ -875,7 +875,7 @@ pub enum PoolExtKey {
     /// Set once the pool has been permanently retired; blocks new deposits
     /// and originations.
     PoolRetired,
-    /// Admin-configured governance vote-weight decay for dormant positions.
+    /// Governance vote-weight decay configuration (see `set_vote_weight_decay`).
     /// Absent means no decay.
     VoteWeightDecay,
 }

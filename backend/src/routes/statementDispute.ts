@@ -26,6 +26,7 @@ import {
   StatementDisputeError,
 } from "../services/statementDispute.js";
 import logger from "../utils/logger.js";
+import { idempotencyMiddleware } from "../middleware/idempotency.js";
 
 export const statementDisputeLoanRouter = Router({ mergeParams: true });
 export const statementDisputeAdminRouter = Router();
@@ -38,7 +39,7 @@ function sendError(res: Response, err: unknown, fallback: string) {
   return res.status(500).json({ error: fallback });
 }
 
-statementDisputeLoanRouter.post("/:id/statement-disputes", async (req: AuthenticatedRequest, res: Response) => {
+statementDisputeLoanRouter.post("/:id/statement-disputes", idempotencyMiddleware, async (req: AuthenticatedRequest, res: Response) => {
   const loanId = String(req.params?.id ?? "");
   const owned = await requireLoanOwnership(req, res, loanId);
   if (!owned) return;

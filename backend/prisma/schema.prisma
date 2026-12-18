@@ -199,6 +199,23 @@ model ReapplicationCooldownOverride {
   grantedAt      DateTime @default(now())
 }
 
+/// One SMS verification code issued for a phone number (issue #1175). Rows
+/// double as the per-number request log used for rate limiting. Only a keyed
+/// hash of the code is stored.
+model PhoneVerification {
+  id             String    @id @default(uuid())
+  stellarAddress String
+  phone          String
+  codeHash       String
+  attempts       Int       @default(0)
+  expiresAt      DateTime
+  consumedAt     DateTime?
+  createdAt      DateTime  @default(now())
+
+  @@index([phone, createdAt])
+  @@index([stellarAddress, phone])
+}
+
 /// A long-running export requested by an admin (issue #1199). Status is one
 /// of QUEUED, RUNNING, COMPLETE or FAILED. Only the requesting admin can read
 /// a job's status.
@@ -1178,6 +1195,11 @@ model NotificationPreference {
   applicant         Applicant @relation(fields: [applicantId], references: [id])
   email             String?
   phone             String?
+  /// The number that last completed SMS code verification (issue #1175). The
+  /// phone counts as verified only while it equals `phone`, so changing the
+  /// number silently drops it back to unverified.
+  verifiedPhone     String?
+  phoneVerifiedAt   DateTime?
   emailAlerts       Boolean  @default(true)
   smsAlerts         Boolean  @default(false)
   escrowApproaching Boolean  @default(true)
