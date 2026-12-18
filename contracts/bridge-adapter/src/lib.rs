@@ -182,14 +182,14 @@ impl StellarBridgeAdapter {
         min_lock_amount: i128,
         max_lock_amount: i128,
         supported_chains: Vec<Symbol>,
-    ) {
+    ) -> Result<(), BridgeError> {
         if env
             .storage()
             .instance()
             .get::<DataKey, Address>(&DataKey::Admin)
             .is_some()
         {
-            panic!("already initialized");
+            return Err(BridgeError::AlreadyInitialized);
         }
 
         let config = BridgeConfig {
@@ -202,6 +202,7 @@ impl StellarBridgeAdapter {
 
         env.storage().instance().set(&DataKey::Admin, &admin);
         env.storage().instance().set(&DataKey::Config, &config);
+        Ok(())
     }
 
     /// Pause bridge operations (admin only).

@@ -70,4 +70,7 @@ pub enum BridgeError {
 
     /// A pending cap increase exists but its timelock has not yet elapsed.
     CapChangeTimelockActive = 20,
+
+    /// `initialize` was called on an already-initialized bridge.
+    AlreadyInitialized = 21,
 }

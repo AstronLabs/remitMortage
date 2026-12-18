@@ -15,6 +15,7 @@ mod test_storage_keys;
 mod amount_validation;
 
 mod auto_deposit;
+mod asset_deposit;
 mod funding_source;
 mod errors;
 mod events;
@@ -62,6 +63,9 @@ mod test_zero_amount;
 
 #[cfg(test)]
 mod test_funding_source;
+
+#[cfg(test)]
+mod test_asset_deposit;
 
 pub use crate::errors::EscrowError;
 use crate::events::emit_event;
@@ -410,6 +414,20 @@ impl EscrowContract {
         goal_id: Symbol,
         amount: i128,
     ) -> Result<(), EscrowError> {
+        Self::do_deposit(env, borrower, goal_id, amount, None)
+    }
+
+    /// Shared body of `deposit` and `deposit_with_asset`. `amount` is always
+    /// in the escrow's base accounting unit. `pull` names the asset and the
+    /// exact amount to take from the borrower; `None` pulls `amount` of the
+    /// base token.
+    fn do_deposit(
+        env: Env,
+        borrower: Address,
+        goal_id: Symbol,
+        amount: i128,
+        pull: Option<(Address, i128)>,
+    ) -> Result<(), EscrowError> {
         borrower.require_auth();
         Self::check_not_paused(&env)?;
         Self::check_whitelist(&env, &borrower)?;
@@ -430,9 +448,10 @@ impl EscrowContract {
                 return Err(EscrowError::AlreadySeized);
             }
 
-            // Transfer USDC from borrower to this contract.
-            let token = get_token_client(&env, &config.token);
-            token.transfer(&borrower, &env.current_contract_address(), &amount);
+            // Transfer the funding asset from borrower to this contract.
+            let (pull_asset, pull_amount) = pull.unwrap_or((config.token.clone(), amount));
+            let token = get_token_client(&env, &pull_asset);
+            token.transfer(&borrower, &env.current_contract_address(), &pull_amount);
 
             // Matching is limited to the first deposit and the configured
             // reserve. A depleted reserve never changes the deposit result.

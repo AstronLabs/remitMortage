@@ -875,6 +875,14 @@ pub enum PoolExtKey {
     /// Set once the pool has been permanently retired; blocks new deposits
     /// and originations.
     PoolRetired,
+    /// Governance vote-weight decay settings (see `set_vote_weight_decay`).
+    /// Absent means no decay.
+    VoteWeightDecay,
+    /// Admin-set maximum amount a single `emergency_withdraw` call may move.
+    /// Absent or `0` means emergency withdrawals are disabled.
+    EmergencyWithdrawCap,
+    /// Lifetime amount moved out of the pool by `emergency_withdraw`.
+    TotalEmergencyWithdrawn,
 }
 
 /// Borrower risk tier, derived from the anchored verification score. Lower

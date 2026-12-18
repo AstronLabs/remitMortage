@@ -309,12 +309,13 @@ impl OraclePriceContract {
 
 #[contractimpl]
 impl OraclePriceContract {
-    pub fn initialize(env: Env, admin: Address) {
+    pub fn initialize(env: Env, admin: Address) -> Result<(), OracleError> {
         if env.storage().instance().has(&DataKey::Admin) {
-            panic!("Already initialized");
+            return Err(OracleError::AlreadyInitialized);
         }
         env.storage().instance().set(&DataKey::Admin, &admin);
         env.storage().instance().set(&DataKey::HaltFlag, &false);
+        Ok(())
     }
 
     pub fn set_deviation_config(env: Env, config: DeviationConfig) {
@@ -567,6 +568,24 @@ mod test {
     fn update_at(env: &Env, client: &OraclePriceContractClient<'_>, ledger: u32, price: i128) {
         env.ledger().set_sequence_number(ledger);
         client.update_price(&price);
+    }
+
+    #[test]
+    fn second_initialize_fails_gracefully_and_leaves_state_untouched() {
+        let env = Env::default();
+        let (_admin, client) = setup(&env, 3);
+        update_at(&env, &client, 1, 100);
+        let price_before = client.get_price();
+
+        let other = Address::generate(&env);
+        assert_eq!(
+            client.try_initialize(&other),
+            Err(Ok(OracleError::AlreadyInitialized))
+        );
+
+        assert_eq!(client.get_price(), price_before);
+        // The original admin still controls the oracle.
+        update_at(&env, &client, 2, 200);
     }
 
     #[test]

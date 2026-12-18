@@ -245,3 +245,21 @@ pub enum BatchYieldPayoutError {
     /// The batch has more entries than `MAX_YIELD_PAYOUT_BATCH_SIZE`.
     BatchTooLarge = 4,
 }
+
+/// Errors returned by the emergency-withdrawal functions. Kept apart from
+/// [`PoolError`] because that enum is at Soroban's 50-variant ceiling.
+#[contracterror]
+#[derive(Copy, Clone, Debug, Eq, PartialEq, PartialOrd, Ord)]
+#[repr(u32)]
+pub enum EmergencyWithdrawError {
+    /// The pool has not been initialized.
+    NotInitialized = 1,
+    /// The amount is zero or negative.
+    InvalidAmount = 2,
+    /// No per-call cap is configured, so emergency withdrawals are disabled.
+    CapNotSet = 3,
+    /// The amount exceeds the configured per-call cap.
+    ExceedsCap = 4,
+    /// The pool does not hold enough liquidity to cover the amount.
+    InsufficientLiquidity = 5,
+}
