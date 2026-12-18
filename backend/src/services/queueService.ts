@@ -51,6 +51,7 @@ export interface WebhookJobData {
     borrower: string;
     amount: string;
     ledger: number;
+    subtype?: string;
   };
   attempt: number;
   webhookSchemaVersion: number;

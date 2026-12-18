@@ -28,6 +28,7 @@ import {
   listSubscriptions,
   getSubscription,
   updateSubscriptionStatus,
+  updateSubscriptionSubtypeFilters,
   rotateSecret,
   confirmSecretRotation,
   replayDelivery,
@@ -84,7 +85,35 @@ const VALID_TOPICS = new Set([
   "repay",
   "all",
 ]);
+const SUBTYPE_FILTER_TOPICS = ["deposit", "withdraw", "release", "disburse", "repay"] as const;
 const VALID_STATUSES = new Set(["active", "paused", "revoked"]);
+
+function parseSubtypeFilters(
+  value: unknown,
+  topics?: unknown
+): Partial<Record<EventTopic, string[]>> | null {
+  if (value === undefined || value === null) return null;
+  if (typeof value !== "object" || Array.isArray(value)) return null;
+
+  const filters: Partial<Record<EventTopic, string[]>> = {};
+  const subscribedTopics = Array.isArray(topics) ? topics as string[] : ["all"];
+  for (const [topic, subtypes] of Object.entries(value as Record<string, unknown>)) {
+    if (!SUBTYPE_FILTER_TOPICS.includes(topic as typeof SUBTYPE_FILTER_TOPICS[number])) return null;
+    if (!subscribedTopics.includes("all") && !subscribedTopics.includes(topic)) return null;
+    if (
+      !Array.isArray(subtypes) ||
+      subtypes.some((subtype) => typeof subtype !== "string" || subtype.trim() === "" || subtype.length > 100)
+    ) {
+      return null;
+    }
+    filters[topic as EventTopic] = [...new Set((subtypes as string[]).map((subtype) => subtype.trim()))];
+  }
+  return filters;
+}
+
+function hasValidSubtypeFilters(value: unknown): boolean {
+  return value === undefined || value === null || parseSubtypeFilters(value) !== null;
+}
 
 function isValidUrl(raw: string): boolean {
   try {
@@ -223,6 +252,7 @@ webhooksRouter.get("/schemas/:version/:topic", (req: Request, res: Response) => 
  *               label:       { type: string, example: "Acme Underwriter" }
  *               url:         { type: string, format: uri, example: "https://partner.example.com/hooks" }
  *               topics:      { type: array, items: { type: string }, example: ["deposit","disburse"] }
+ *               subtypeFilters: { type: object, additionalProperties: { type: array, items: { type: string } }, example: { repay: ["payment_recorded"] } }
  *               ownerAddress: { type: string, example: "GABC..." }
  *     responses:
  *       201:
@@ -240,6 +270,7 @@ webhooksRouter.post(
       label,
       url,
       topics,
+      subtypeFilters,
       ownerAddress,
       webhookSchemaVersion,
       retryCount,
@@ -268,6 +299,22 @@ webhooksRouter.post(
       }
     }
 
+    if (!hasValidSubtypeFilters(subtypeFilters)) {
+      res.status(400).json({
+        error: "validation",
+        message: "`subtypeFilters` must map subscribed topics to arrays of non-empty subtype strings",
+      });
+      return;
+    }
+    const parsedSubtypeFilters = parseSubtypeFilters(subtypeFilters, topics);
+    if (subtypeFilters != null && parsedSubtypeFilters === null) {
+      res.status(400).json({
+        error: "validation",
+        message: "`subtypeFilters` may only include topics in `topics`",
+      });
+      return;
+    }
+
     if (webhookSchemaVersion !== undefined && ![1, 2].includes(webhookSchemaVersion)) {
       res.status(400).json({
         error: "validation",
@@ -281,6 +328,7 @@ webhooksRouter.post(
         label: label.trim(),
         url: url.trim(),
         topics: topics as EventTopic[] | undefined,
+        subtypeFilters: parsedSubtypeFilters ?? undefined,
         ownerAddress: ownerAddress ?? undefined,
         webhookSchemaVersion,
         retryCount,
@@ -302,6 +350,83 @@ webhooksRouter.post(
         return;
       }
       const message = err instanceof Error ? err.message : "Failed to create subscription";
+      res.status(500).json({ error: "server_error", message });
+    }
+  }
+);
+
+/**
+ * @openapi
+ * /api/webhooks/subscriptions/{id}/filters:
+ *   patch:
+ *     summary: Update event subtype filters
+ *     description: >-
+ *       Replaces the subscription's subtype allow-list per event topic.
+ *       Send null to clear all filters. Changes apply to the next event.
+ *     tags: [Webhooks]
+ *     security:
+ *       - bearerAuth: []
+ *     parameters:
+ *       - in: path
+ *         name: id
+ *         required: true
+ *         schema: { type: string }
+ *     requestBody:
+ *       required: true
+ *       content:
+ *         application/json:
+ *           schema:
+ *             type: object
+ *             required: [subtypeFilters]
+ *             properties:
+ *               subtypeFilters:
+ *                 type: object
+ *                 nullable: true
+ *                 additionalProperties:
+ *                   type: array
+ *                   items: { type: string }
+ *                 example: { repay: ["payment_recorded"] }
+ *     responses:
+ *       200:
+ *         description: Updated subscription
+ *       400:
+ *         description: Invalid subtype filter or unsubscribed topic
+ *       404:
+ *         description: Subscription not found
+ */
+
+webhooksRouter.patch(
+  "/subscriptions/:id/filters",
+  requireAdmin,
+  async (req: Request, res: Response): Promise<void> => {
+    const { subtypeFilters } = req.body ?? {};
+    if (subtypeFilters === undefined || !hasValidSubtypeFilters(subtypeFilters)) {
+      res.status(400).json({
+        error: "validation",
+        message: "`subtypeFilters` must be null or map subscribed topics to arrays of non-empty subtype strings",
+      });
+      return;
+    }
+
+    try {
+      const id = Array.isArray(req.params.id) ? req.params.id[0] : req.params.id;
+      const existing = await getSubscription(id);
+      if (!existing) {
+        res.status(404).json({ error: "not_found", message: "Subscription not found" });
+        return;
+      }
+      const filters = parseSubtypeFilters(subtypeFilters, existing.topics);
+      if (subtypeFilters !== null && filters === null) {
+        res.status(400).json({
+          error: "validation",
+          message: "`subtypeFilters` may only include topics in this subscription",
+        });
+        return;
+      }
+      const subscription = await updateSubscriptionSubtypeFilters(id, filters);
+      res.json({ subscription });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : "Failed to update subtype filters";
       res.status(500).json({ error: "server_error", message });
     }
   }

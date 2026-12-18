@@ -370,7 +370,10 @@ export async function dispatchNotification(id: string): Promise<boolean> {
  * Internal helper to dispatch SMS messages.
  */
 async function handleSmsDispatch(recipient: string, content: string): Promise<boolean> {
-  logger.info(`[SMS Dispatcher] Sending SMS to ${recipient}: "${content}"`);
+  logger.info("[SMS Dispatcher] Sending SMS", {
+    recipient,
+    contentLength: content.length,
+  });
   // Simulated SMS provider integration (e.g. Twilio / MessageBird)
   return true;
 }
