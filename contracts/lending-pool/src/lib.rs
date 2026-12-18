@@ -20,6 +20,8 @@ mod cooling_off;
 mod early_exit_fee;
 mod term_yield;
 mod hardship_extension;
+mod batched_migration;
+mod first_loss_reserve;
 mod liquidity_reserve;
 mod pause_reason;
 mod referral;
@@ -58,6 +60,15 @@ mod test_yield_mode;
 
 #[cfg(test)]
 mod test_batch_yield_payout;
+
+#[cfg(test)]
+mod test_whitelist_batch;
+
+#[cfg(test)]
+mod test_first_loss_reserve;
+
+#[cfg(test)]
+mod test_batched_migration;
 
 #[cfg(test)]
 mod test_first_payment_grace_period;
@@ -200,7 +211,7 @@ pub use crate::types::{
     PendingHaircutChange, PendingRateCurveChange,
     PendingUpgradeRecord, PendingWindDown, PoolConfig, PoolExtKey, PoolHealth, ProofOfReserves,
     QueuedWithdrawal, RepaymentAssetRecord, RepaymentSchedule, RestructureProposal, RiskTier,
-    ScheduleView, Tranche, TrancheInfo, VersionRange, WindDownStatus, YieldMode, YieldPayout,
+    ScheduleView, Tranche, TrancheInfo, VersionRange, VoteWeightDecay, WindDownStatus, YieldMode, YieldPayout,
 };
 use soroban_sdk::xdr::ToXdr;
 use soroban_sdk::{
@@ -277,6 +288,12 @@ const MAX_REPAYMENT_REFERENCE_BYTES: u32 = 128;
 /// and may write the investor record and run a token transfer, so the cap
 /// keeps the transaction inside Soroban's per-transaction resource limits.
 const MAX_YIELD_PAYOUT_BATCH_SIZE: u32 = 50;
+
+/// Most addresses a single `batch_add_to_whitelist` or
+/// `batch_remove_from_whitelist` call may carry. Each address writes (or
+/// removes) up to two persistent entries and emits an event, so the cap keeps
+/// the transaction inside Soroban's per-transaction write and event limits.
+const MAX_WHITELIST_BATCH_SIZE: u32 = 50;
 
 /// Oracle prices are fixed-point with 7 decimals (the pool token's own
 /// precision): a price of `ORACLE_PRICE_SCALE` values one unit of collateral
@@ -4700,6 +4717,7 @@ impl LendingPoolContract {
         amount: i128,
     ) -> Result<(), PoolError> {
         Self::check_not_paused(&env)?;
+        batched_migration::require_complete(&env)?;
 
         let config = Self::read_config(&env)?;
         Self::authorize_admin_action(&env, &config.admin, "disburse");
@@ -4771,11 +4789,15 @@ impl LendingPoolContract {
             }
 
             if origination_fee > 0 {
-                token.transfer(
-                    &env.current_contract_address(),
-                    &config.treasury_address,
-                    &origination_fee,
-                );
+                // The reserve's share stays in the pool; the rest goes to the treasury.
+                let treasury_fee = first_loss_reserve::fund_from_fee(&env, origination_fee);
+                if treasury_fee > 0 {
+                    token.transfer(
+                        &env.current_contract_address(),
+                        &config.treasury_address,
+                        &treasury_fee,
+                    );
+                }
                 Self::add_loan_fee(&env, &loan_id, origination_fee);
             }
 
@@ -4905,6 +4927,7 @@ impl LendingPoolContract {
     /// Admin-only. Returns the number of successfully disbursed loans.
     pub fn batch_disburse(env: Env, requests: Vec<BatchDisburseItem>) -> Result<u32, PoolError> {
         Self::check_not_paused(&env)?;
+        batched_migration::require_complete(&env)?;
         let config = Self::read_config(&env)?;
         Self::authorize_admin_action(&env, &config.admin, "batch_disburse");
 
@@ -5014,11 +5037,15 @@ impl LendingPoolContract {
             }
 
             if origination_fee > 0 {
-                token.transfer(
-                    &env.current_contract_address(),
-                    &config.treasury_address,
-                    &origination_fee,
-                );
+                // The reserve's share stays in the pool; the rest goes to the treasury.
+                let treasury_fee = first_loss_reserve::fund_from_fee(&env, origination_fee);
+                if treasury_fee > 0 {
+                    token.transfer(
+                        &env.current_contract_address(),
+                        &config.treasury_address,
+                        &treasury_fee,
+                    );
+                }
                 Self::add_loan_fee(&env, &item.loan_id, origination_fee);
             }
             let recipient_amount = net_disbursement - premium;
@@ -6718,6 +6745,7 @@ impl LendingPoolContract {
     ) -> Result<(), PoolError> {
         let env = env.clone();
         let loan_id = loan_id.clone();
+        batched_migration::require_complete(&env)?;
 
         let mut loan = Self::read_loan(&env, &loan_id)?;
 
@@ -6781,7 +6809,11 @@ impl LendingPoolContract {
         }
         let seized_amount = seized_amount - keeper_reward;
 
-        let net_loss = gross_loss.saturating_sub(seized_amount);
+        let total_net_loss = gross_loss.saturating_sub(seized_amount);
+
+        // The first-loss reserve absorbs the loss before any tranche is touched.
+        let reserve_absorbed = first_loss_reserve::absorb_loss(&env, total_net_loss);
+        let net_loss = total_net_loss - reserve_absorbed;
 
         // Collateral increases liquidity; unrecovered debt is removed from
         // pool liquidity and absorbed by tranches.
@@ -10579,6 +10611,103 @@ impl LendingPoolContract {
         Self::write_whitelist_entry(&env, &address, expires_at);
         emit_event(&env, 1, (symbol_short!("wl_add"),), (address,));
 
+        Ok(())
+    }
+
+    /// Add many addresses to the permissioned-mode whitelist in one
+    /// transaction. Admin-only.
+    ///
+    /// Each address is written exactly as `add_to_whitelist` writes it (default
+    /// validity applied) and emits its own `wl_add` event, so indexers need no
+    /// change. The batch is atomic: it is validated in full before anything is
+    /// written, so one bad entry rejects the whole call.
+    ///
+    /// # Errors
+    /// * `EmptyBatch` — there are no addresses.
+    /// * `BatchTooLarge` — more than `MAX_WHITELIST_BATCH_SIZE` addresses.
+    /// * `DuplicateAddress` — an address appears twice.
+    ///
+    /// Returns the number of addresses added.
+    pub fn batch_add_to_whitelist(
+        env: Env,
+        addresses: Vec<Address>,
+    ) -> Result<u32, BatchWhitelistError> {
+        let config = Self::read_config(&env).map_err(|_| BatchWhitelistError::NotInitialized)?;
+        Self::authorize_admin_action(&env, &config.admin, "batch_add_to_whitelist");
+        Self::validate_whitelist_batch(&addresses)?;
+
+        let expires_at = Self::default_whitelist_expiry(&env);
+        for address in addresses.iter() {
+            Self::write_whitelist_entry(&env, &address, expires_at);
+            emit_event(&env, 1, (symbol_short!("wl_add"),), (address,));
+        }
+        Ok(addresses.len())
+    }
+
+    /// Remove many addresses from the permissioned-mode whitelist in one
+    /// transaction. Admin-only.
+    ///
+    /// Each address is removed exactly as `remove_from_whitelist` removes it
+    /// and emits its own `wl_rm` event. The batch is atomic: an address that is
+    /// not on the whitelist rejects the whole call rather than being skipped.
+    ///
+    /// # Errors
+    /// * `EmptyBatch` — there are no addresses.
+    /// * `BatchTooLarge` — more than `MAX_WHITELIST_BATCH_SIZE` addresses.
+    /// * `DuplicateAddress` — an address appears twice.
+    /// * `NotWhitelisted` — an address has no whitelist entry.
+    ///
+    /// Returns the number of addresses removed.
+    pub fn batch_remove_from_whitelist(
+        env: Env,
+        addresses: Vec<Address>,
+    ) -> Result<u32, BatchWhitelistError> {
+        let config = Self::read_config(&env).map_err(|_| BatchWhitelistError::NotInitialized)?;
+        Self::authorize_admin_action(&env, &config.admin, "batch_remove_from_whitelist");
+        Self::validate_whitelist_batch(&addresses)?;
+        for address in addresses.iter() {
+            if !Self::whitelist_flag(&env, &address) {
+                return Err(BatchWhitelistError::NotWhitelisted);
+            }
+        }
+
+        for address in addresses.iter() {
+            env.storage()
+                .persistent()
+                .remove(&DataKey::Whitelist(address.clone()));
+            env.storage()
+                .persistent()
+                .remove(&PoolExtKey::WhitelistExpiry(address.clone()));
+            emit_event(&env, 1, (symbol_short!("wl_rm"),), (address,));
+        }
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+        Ok(addresses.len())
+    }
+
+    /// The most addresses a whitelist batch call accepts.
+    pub fn get_max_whitelist_batch_size(_env: Env) -> u32 {
+        MAX_WHITELIST_BATCH_SIZE
+    }
+
+    /// Shared size and duplicate checks for the batch whitelist functions.
+    fn validate_whitelist_batch(addresses: &Vec<Address>) -> Result<(), BatchWhitelistError> {
+        let len = addresses.len();
+        if len == 0 {
+            return Err(BatchWhitelistError::EmptyBatch);
+        }
+        if len > MAX_WHITELIST_BATCH_SIZE {
+            return Err(BatchWhitelistError::BatchTooLarge);
+        }
+        for i in 0..len {
+            let address = addresses.get_unchecked(i);
+            for j in 0..i {
+                if addresses.get_unchecked(j) == address {
+                    return Err(BatchWhitelistError::DuplicateAddress);
+                }
+            }
+        }
         Ok(())
     }
 

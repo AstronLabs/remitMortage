@@ -66,6 +66,10 @@ pub enum DataKey {
     /// Voting power per signer frozen when a proposal was submitted, keyed by
     /// proposal ID. Absent for proposals created before delegation existed.
     PowerSnapshot(u32),
+    /// Delegation edges (delegator -> delegate) frozen when a proposal was
+    /// submitted, keyed by proposal ID. Lets a delegator vote directly on
+    /// that one proposal. Absent for proposals created before overrides existed.
+    DelegationSnapshot(u32),
 }
 
 #[contract]
@@ -163,15 +167,25 @@ impl GovernanceContract {
 
         // Freeze delegation as it stands now, so later delegate/revoke calls
         // cannot move voting power on a proposal that is already open.
-        let snapshot = Self::build_power_snapshot(&env, &config);
+        let (snapshot, edges) = Self::build_power_snapshot(&env, &config);
         env.storage()
             .instance()
             .set(&DataKey::PowerSnapshot(new_id), &snapshot);
+        env.storage()
+            .instance()
+            .set(&DataKey::DelegationSnapshot(new_id), &edges);
 
         new_id
     }
 
     /// Casts a vote on an open proposal. If the quorum threshold is reached, the status becomes Passed.
+    ///
+    /// A signer who delegated when the proposal opened may still vote on it
+    /// directly, overriding their delegate for this proposal only. Their own
+    /// weight of 1 is then counted once, through them rather than through the
+    /// delegate: if the delegate has not voted yet, the delegate's weight on
+    /// this proposal drops by 1; if the delegate already voted, that weight was
+    /// counted in their vote and the override adds nothing further.
     pub fn vote(env: Env, signer: Address, proposal_id: u32) {
         signer.require_auth();
 
@@ -202,9 +216,11 @@ impl GovernanceContract {
 
         // 5. Record the vote, weighted by the power snapshotted when the
         // proposal was opened (own vote plus any delegations to this signer).
-        let power = Self::snapshot_power(&env, proposal_id, &signer);
+        let mut power = Self::snapshot_power(&env, proposal_id, &signer);
         if power == 0 {
-            panic!("Voting power is delegated to another signer");
+            let delegate = Self::snapshot_delegate(&env, proposal_id, &signer)
+                .unwrap_or_else(|| panic!("Voting power is delegated to another signer"));
+            power = Self::override_delegate(&env, proposal_id, &proposal, &delegate);
         }
         proposal.voters.push_back(signer);
         proposal.vote_count += power;
@@ -404,8 +420,12 @@ impl GovernanceContract {
     /// delegated to a valid signer holds 0, and the delegate gains 1 for each
     /// delegator. Delegations involving an address that is no longer a signer
     /// are ignored, leaving the delegator with their own vote.
-    fn build_power_snapshot(env: &Env, config: &GovernanceConfig) -> Map<Address, u32> {
+    fn build_power_snapshot(
+        env: &Env,
+        config: &GovernanceConfig,
+    ) -> (Map<Address, u32>, Map<Address, Address>) {
         let mut power: Map<Address, u32> = Map::new(env);
+        let mut edges: Map<Address, Address> = Map::new(env);
         for signer in config.signers.iter() {
             power.set(signer, 1);
         }
@@ -416,13 +436,49 @@ impl GovernanceContract {
                 .get(&DataKey::Delegation(signer.clone()));
             if let Some(delegate) = delegate {
                 if config.signers.contains(&delegate) {
-                    power.set(signer, 0);
+                    power.set(signer.clone(), 0);
                     let current = power.get(delegate.clone()).unwrap_or(0);
-                    power.set(delegate, current + 1);
+                    power.set(delegate.clone(), current + 1);
+                    edges.set(signer, delegate);
                 }
             }
         }
-        power
+        (power, edges)
+    }
+
+    /// The delegate `signer` was delegating to when `proposal_id` opened.
+    fn snapshot_delegate(env: &Env, proposal_id: u32, signer: &Address) -> Option<Address> {
+        let edges: Option<Map<Address, Address>> = env
+            .storage()
+            .instance()
+            .get(&DataKey::DelegationSnapshot(proposal_id));
+        edges.and_then(|map| map.get(signer.clone()))
+    }
+
+    /// Weight a delegator's direct vote adds on `proposal_id`. Takes the
+    /// delegator's own weight of 1 back from `delegate` so it is never counted
+    /// twice — unless the delegate already voted, in which case it was counted
+    /// in their vote and the override adds nothing.
+    fn override_delegate(
+        env: &Env,
+        proposal_id: u32,
+        proposal: &Proposal,
+        delegate: &Address,
+    ) -> u32 {
+        if proposal.voters.contains(delegate) {
+            return 0;
+        }
+        let mut snapshot: Map<Address, u32> = env
+            .storage()
+            .instance()
+            .get(&DataKey::PowerSnapshot(proposal_id))
+            .unwrap_or_else(|| Map::new(env));
+        let delegate_power = snapshot.get(delegate.clone()).unwrap_or(1);
+        snapshot.set(delegate.clone(), delegate_power.saturating_sub(1));
+        env.storage()
+            .instance()
+            .set(&DataKey::PowerSnapshot(proposal_id), &snapshot);
+        1
     }
 
     /// Snapshotted power for `signer`. Proposals without a snapshot (created
@@ -446,6 +502,9 @@ impl GovernanceContract {
         env.storage()
             .instance()
             .remove(&DataKey::PowerSnapshot(proposal_id));
+        env.storage()
+            .instance()
+            .remove(&DataKey::DelegationSnapshot(proposal_id));
     }
 
     /// View function to fetch the current governance configuration.
@@ -1091,14 +1150,67 @@ mod test {
     }
 
     #[test]
-    #[should_panic(expected = "Voting power is delegated to another signer")]
-    fn test_delegator_cannot_vote_directly() {
+    fn test_delegator_can_override_the_delegate_on_one_proposal() {
+        let env = Env::default();
+        let (client, [s1, s2, s3, ..]) = delegation_setup(&env);
+
+        client.delegate(&s2, &s1);
+        let overridden = submit(&env, &client, &s1);
+        let untouched = submit(&env, &client, &s1);
+
+        // s2 votes directly on the first proposal: their own weight counts
+        // once, and the delegate is left with only their own.
+        client.vote(&s2, &overridden);
+        assert_eq!(client.get_proposal(&overridden).unwrap().vote_count, 1);
+        assert_eq!(client.get_voting_power(&overridden, &s1), 1);
+        client.vote(&s1, &overridden);
+        assert_eq!(client.get_proposal(&overridden).unwrap().vote_count, 2);
+        client.vote(&s3, &overridden);
+        assert_eq!(
+            client.get_proposal(&overridden).unwrap().status,
+            ProposalStatus::Passed
+        );
+
+        // The delegation is untouched: s1 still carries s2 on the other proposal.
+        assert_eq!(client.get_delegate(&s2), Some(s1.clone()));
+        assert_eq!(client.get_voting_power(&untouched, &s1), 2);
+        client.vote(&s1, &untouched);
+        assert_eq!(client.get_proposal(&untouched).unwrap().vote_count, 2);
+    }
+
+    #[test]
+    fn test_override_after_the_delegate_voted_does_not_double_count() {
         let env = Env::default();
         let (client, [s1, s2, ..]) = delegation_setup(&env);
 
         client.delegate(&s2, &s1);
         let id = submit(&env, &client, &s1);
+
+        client.vote(&s1, &id);
+        assert_eq!(client.get_proposal(&id).unwrap().vote_count, 2);
+
+        // s2's weight is already in s1's vote; voting directly adds nothing more.
         client.vote(&s2, &id);
+        let proposal = client.get_proposal(&id).unwrap();
+        assert_eq!(proposal.vote_count, 2);
+        assert!(proposal.voters.contains(&s2));
+        assert!(client.try_vote(&s2, &id).is_err());
+    }
+
+    #[test]
+    fn test_override_does_not_reduce_other_delegators_weight() {
+        let env = Env::default();
+        let (client, [s1, s2, s3, ..]) = delegation_setup(&env);
+
+        client.delegate(&s2, &s1);
+        client.delegate(&s3, &s1);
+        let id = submit(&env, &client, &s1);
+        assert_eq!(client.get_voting_power(&id, &s1), 3);
+
+        client.vote(&s2, &id);
+        client.vote(&s1, &id);
+        // s2 (1) + s1 carrying only s3 and themself (2).
+        assert_eq!(client.get_proposal(&id).unwrap().vote_count, 3);
     }
 
     #[test]
@@ -1131,8 +1243,10 @@ mod test {
         client.revoke_delegation(&s2);
         assert_eq!(client.get_voting_power(&open, &s1), 2);
         assert_eq!(client.get_voting_power(&open, &s2), 0);
-        assert!(client.try_vote(&s2, &open).is_err());
         client.vote(&s1, &open);
+        assert_eq!(client.get_proposal(&open).unwrap().vote_count, 2);
+        // s2 may still vote directly, but it adds nothing: s1 already carried it.
+        client.vote(&s2, &open);
         assert_eq!(client.get_proposal(&open).unwrap().vote_count, 2);
 
         // The next proposal reflects the revocation.
