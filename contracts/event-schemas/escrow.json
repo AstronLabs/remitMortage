@@ -81,6 +81,20 @@
         "version": 1
       }
     ],
+    "ben_chg": [
+      {
+        "topicArgs": [
+          "goal_id"
+        ],
+        "dataKind": "tuple",
+        "data": [
+          "borrower",
+          "old_beneficiary",
+          "new_beneficiary"
+        ],
+        "version": 1
+      }
+    ],
     "ben_claim": [
       {
         "topicArgs": [
@@ -132,6 +146,28 @@
         "version": 1
       }
     ],
+    "dep_asset_add": [
+      {
+        "topicArgs": [
+          "asset"
+        ],
+        "dataKind": "value",
+        "data": [
+          "pegged"
+        ],
+        "version": 1
+      }
+    ],
+    "dep_asset_rm": [
+      {
+        "topicArgs": [
+          "asset"
+        ],
+        "dataKind": "tuple",
+        "data": [],
+        "version": 1
+      }
+    ],
     "deposit": [
       {
         "topicArgs": [
@@ -142,6 +178,36 @@
           "borrower",
           "amount + matched",
           "deposited"
+        ],
+        "version": 1
+      }
+    ],
+    "deposit_asset": [
+      {
+        "topicArgs": [
+          "borrower",
+          "goal_id"
+        ],
+        "dataKind": "tuple",
+        "data": [
+          "asset",
+          "to_pull",
+          "credited"
+        ],
+        "version": 1
+      }
+    ],
+    "deposit_source": [
+      {
+        "topicArgs": [
+          "borrower",
+          "goal_id"
+        ],
+        "dataKind": "tuple",
+        "data": [
+          "seq",
+          "amount",
+          "tag as u32"
         ],
         "version": 1
       }

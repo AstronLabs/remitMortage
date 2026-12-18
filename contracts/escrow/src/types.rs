@@ -199,6 +199,9 @@ pub enum DataKey {
     LendingPool,
     /// Beneficiary designated by the borrower for a given goal.
     Beneficiary(Address, Symbol),
+    /// Set permanently once any funds have been released from a goal's
+    /// escrow; from then on its beneficiary can no longer be changed.
+    BeneficiaryLocked(Address, Symbol),
     /// Multi-beneficiary split list designated by the borrower for a given goal.
     /// When present it takes precedence over the legacy single `Beneficiary` key.
     BeneficiaryList(Address, Symbol),
