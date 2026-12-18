@@ -20,6 +20,7 @@ mod cooling_off;
 mod early_exit_fee;
 mod term_yield;
 mod hardship_extension;
+mod grace_cap;
 mod batched_migration;
 mod first_loss_reserve;
 mod liquidity_reserve;
@@ -184,6 +185,9 @@ mod test_cooling_off;
 mod test_hardship_extension;
 
 #[cfg(test)]
+mod test_grace_cap;
+
+#[cfg(test)]
 mod test_pause_reason;
 
 #[cfg(test)]
@@ -199,7 +203,7 @@ mod test_early_exit_fee;
 mod test_emergency_withdraw;
 
 pub use crate::errors::{
-    BatchRepayError, BatchYieldPayoutError, EmergencyWithdrawError, LoanAssumptionError, PoolError,
+    BatchRepayError, BatchWhitelistError, BatchYieldPayoutError, EmergencyWithdrawError, LoanAssumptionError, PoolError,
     RateAdjustmentError, WithdrawalQueueError,
 };
 pub use crate::term_yield::{TermLot, YieldTier};
@@ -4437,6 +4441,10 @@ impl LendingPoolContract {
         if current_ledger > grace_deadline {
             return Err(PoolError::LoanNotGoodStanding);
         }
+
+        // Combined lifetime cap across every grace-type accommodation (#1173),
+        // checked after this mechanism's own limit and before any fee is taken.
+        Self::consume_grace_allowance(&env, &loan_id)?;
 
         // Charge one-time extension fee (basis points of outstanding debt) routed to treasury
         let config = Self::read_config(&env)?;

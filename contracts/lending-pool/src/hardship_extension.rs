@@ -92,6 +92,10 @@ impl LendingPoolContract {
             return Err(PoolError::LoanNotGoodStanding);
         }
 
+        // Combined lifetime cap across every grace-type accommodation (#1173),
+        // checked after this mechanism's own once-per-loan limit.
+        Self::consume_grace_allowance(&env, &loan_id)?;
+
         // Remaining months on the schedule as it stands today.
         let remaining_months = schedule
             .duration_months
