@@ -875,6 +875,9 @@ pub enum PoolExtKey {
     /// Set once the pool has been permanently retired; blocks new deposits
     /// and originations.
     PoolRetired,
+    /// Governance vote-weight decay configuration (see `set_vote_weight_decay`).
+    /// Absent means no decay.
+    VoteWeightDecay,
 }
 
 /// Borrower risk tier, derived from the anchored verification score. Lower
