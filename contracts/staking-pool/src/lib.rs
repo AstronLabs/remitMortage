@@ -33,6 +33,8 @@ pub enum StakingError {
     EmptyPool = 4,
     /// The token has not been registered on the pool via `add_token`.
     UnsupportedToken = 5,
+    /// `initialize` was called on an already-initialized pool.
+    AlreadyInitialized = 6,
 }
 
 /// Multi-asset staking pool data key.
@@ -178,15 +180,16 @@ impl StakingPoolContract {
 #[contractimpl]
 impl StakingPoolContract {
     /// Initialize the staking pool with an admin address.
-    pub fn initialize(env: Env, admin: Address) {
+    pub fn initialize(env: Env, admin: Address) -> Result<(), StakingError> {
         if env.storage().instance().has(&DataKey::Admin) {
-            panic!("already initialized");
+            return Err(StakingError::AlreadyInitialized);
         }
         admin.require_auth();
 
         env.storage().instance().set(&DataKey::Admin, &admin);
         env.storage().instance().set(&DataKey::TotalShares, &0i128);
         Self::bump_instance(&env);
+        Ok(())
     }
 
     /// Register a new supported token with an APY. Admin only.
@@ -614,11 +617,26 @@ mod test {
     fn test_double_initialize_fails() {
         let env = Env::default();
         env.mock_all_auths();
-        let (admin, _token_a, _token_b, client) = setup(&env);
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            client.initialize(&admin);
-        }));
-        assert!(result.is_err());
+        let (admin, token_a, _token_b, client) = setup(&env);
+        client.add_token(&token_a, &500u32);
+        let tokens_before = client.get_supported_tokens();
+        let shares_before = client.get_total_shares();
+
+        // A redundant call by a different would-be admin fails gracefully.
+        let other = Address::generate(&env);
+        assert_eq!(
+            client.try_initialize(&other),
+            Err(Ok(StakingError::AlreadyInitialized))
+        );
+        assert_eq!(
+            client.try_initialize(&admin),
+            Err(Ok(StakingError::AlreadyInitialized))
+        );
+
+        // State is untouched, and the original admin still controls the pool.
+        assert_eq!(client.get_supported_tokens(), tokens_before);
+        assert_eq!(client.get_total_shares(), shares_before);
+        client.add_token(&Address::generate(&env), &100u32);
     }
 
     #[test]

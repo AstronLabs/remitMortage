@@ -14,9 +14,18 @@ mod test_storage_keys;
 mod amount_validation;
 
 use soroban_sdk::{
-    contract, contractimpl, contracttype, symbol_short, Address, Bytes, Env, IntoVal, Map, Symbol,
+    contract, contracterror, contractimpl, contracttype, symbol_short, Address, Bytes, Env, IntoVal, Map, Symbol,
     Vec,
 };
+
+/// Errors returned by the governance contract.
+#[contracterror]
+#[derive(Copy, Clone, Debug, Eq, PartialEq, PartialOrd, Ord)]
+#[repr(u32)]
+pub enum GovernanceError {
+    /// `initialize` was called on an already-initialized contract.
+    AlreadyInitialized = 1,
+}
 
 #[contracttype]
 #[derive(Clone, Debug, PartialEq)]
@@ -84,9 +93,9 @@ impl GovernanceContract {
         guardian: Address,
         signers: Vec<Address>,
         quorum_bps: u32,
-    ) {
+    ) -> Result<(), GovernanceError> {
         if env.storage().instance().has(&DataKey::Config) {
-            panic!("Already initialized");
+            return Err(GovernanceError::AlreadyInitialized);
         }
         if quorum_bps > 10000 {
             panic!("Quorum basis points cannot exceed 10000");
@@ -108,6 +117,7 @@ impl GovernanceContract {
         env.storage()
             .instance()
             .set(&DataKey::LastProposalId, &0u32);
+        Ok(())
     }
 
     /// Submits a new milestone approval proposal referencing an IPFS evidence hash.
@@ -585,6 +595,34 @@ impl GovernanceContract {
 mod test {
     use super::*;
     use soroban_sdk::{testutils::Address as _, Env, Vec};
+
+    #[test]
+    fn second_initialize_fails_gracefully_and_leaves_state_untouched() {
+        let env = Env::default();
+        let contract_id = env.register(GovernanceContract, ());
+        let client = GovernanceContractClient::new(&env, &contract_id);
+
+        let admin = Address::generate(&env);
+        let guardian = Address::generate(&env);
+        let mut signers = Vec::new(&env);
+        signers.push_back(Address::generate(&env));
+        client.initialize(&admin, &guardian, &signers, &5000);
+        let before = client.get_config();
+
+        let mut other_signers = Vec::new(&env);
+        other_signers.push_back(Address::generate(&env));
+        assert_eq!(
+            client.try_initialize(
+                &Address::generate(&env),
+                &Address::generate(&env),
+                &other_signers,
+                &10000
+            ),
+            Err(Ok(GovernanceError::AlreadyInitialized))
+        );
+
+        assert_eq!(client.get_config(), before);
+    }
 
     #[test]
     fn test_initialize_and_config() {

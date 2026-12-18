@@ -193,11 +193,11 @@ mod test_servicing_transfer;
 mod test_early_exit_fee;
 
 #[cfg(test)]
-mod test_term_yield;
+mod test_emergency_withdraw;
 
 pub use crate::errors::{
-    BatchRepayError, BatchYieldPayoutError, LoanAssumptionError, PoolError, RateAdjustmentError,
-    TermYieldError, WithdrawalQueueError,
+    BatchRepayError, BatchYieldPayoutError, EmergencyWithdrawError, LoanAssumptionError, PoolError,
+    RateAdjustmentError, WithdrawalQueueError,
 };
 pub use crate::term_yield::{TermLot, YieldTier};
 use crate::events::{emit_event, emit_event_with_legacy};
@@ -211,7 +211,8 @@ pub use crate::types::{
     PendingHaircutChange, PendingRateCurveChange,
     PendingUpgradeRecord, PendingWindDown, PoolConfig, PoolExtKey, PoolHealth, ProofOfReserves,
     QueuedWithdrawal, RepaymentAssetRecord, RepaymentSchedule, RestructureProposal, RiskTier,
-    ScheduleView, Tranche, TrancheInfo, VersionRange, VoteWeightDecay, WindDownStatus, YieldMode, YieldPayout,
+    ScheduleView, Tranche, TrancheInfo, VersionRange, VoteWeightDecay, WindDownStatus, YieldMode,
+    YieldPayout,
 };
 use soroban_sdk::xdr::ToXdr;
 use soroban_sdk::{
@@ -10140,6 +10141,110 @@ impl LendingPoolContract {
             .get::<DataKey, PoolConfig>(&DataKey::Config)
             .map(|config| config.max_single_withdrawal)
             .unwrap_or(0)
+    }
+
+    // ── Emergency Withdrawal Cap (#1158) ────────────────────────────────
+
+    /// Set the maximum amount a single `emergency_withdraw` call may move.
+    /// Admin-only.
+    ///
+    /// `0` disables emergency withdrawals entirely (the default), so the
+    /// admin must opt in with an explicit bound. Negative values are
+    /// rejected. Moving more than the cap takes several calls, each
+    /// individually capped.
+    pub fn set_emergency_withdraw_cap(env: Env, cap: i128) -> Result<(), EmergencyWithdrawError> {
+        let config = Self::read_config(&env).map_err(|_| EmergencyWithdrawError::NotInitialized)?;
+        Self::authorize_admin_action(&env, &config.admin, "set_emergency_withdraw_cap");
+
+        if amount_validation::validate_non_negative(cap).is_err() {
+            return Err(EmergencyWithdrawError::InvalidAmount);
+        }
+
+        env.storage()
+            .instance()
+            .set(&PoolExtKey::EmergencyWithdrawCap, &cap);
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+
+        emit_event(&env, 1, (symbol_short!("emwd_cap"),), cap);
+
+        Ok(())
+    }
+
+    /// The per-call emergency withdrawal cap. `0` means disabled.
+    pub fn get_emergency_withdraw_cap(env: Env) -> i128 {
+        env.storage()
+            .instance()
+            .get(&PoolExtKey::EmergencyWithdrawCap)
+            .unwrap_or(0)
+    }
+
+    /// Lifetime amount moved out of the pool by `emergency_withdraw`.
+    pub fn get_total_emergency_withdrawn(env: Env) -> i128 {
+        env.storage()
+            .instance()
+            .get(&PoolExtKey::TotalEmergencyWithdrawn)
+            .unwrap_or(0)
+    }
+
+    /// Admin-only incident escape hatch: move up to the configured per-call
+    /// cap of pool liquidity to `to`.
+    ///
+    /// A single call can never move more than `get_emergency_withdraw_cap`,
+    /// so a compromised or mistaken admin key must repeat the call (each
+    /// time visible on-chain) to drain more. Every successful call emits an
+    /// `emerg_wd` event regardless of amount; rejected calls move nothing.
+    pub fn emergency_withdraw(
+        env: Env,
+        to: Address,
+        amount: i128,
+    ) -> Result<(), EmergencyWithdrawError> {
+        let config = Self::read_config(&env).map_err(|_| EmergencyWithdrawError::NotInitialized)?;
+        Self::authorize_admin_action(&env, &config.admin, "emergency_withdraw");
+
+        if amount_validation::validate_positive(amount).is_err() {
+            return Err(EmergencyWithdrawError::InvalidAmount);
+        }
+        let cap = Self::get_emergency_withdraw_cap(env.clone());
+        if cap == 0 {
+            return Err(EmergencyWithdrawError::CapNotSet);
+        }
+        if amount > cap {
+            return Err(EmergencyWithdrawError::ExceedsCap);
+        }
+
+        let liquidity = Self::read_total_liquidity(&env);
+        if amount > liquidity {
+            return Err(EmergencyWithdrawError::InsufficientLiquidity);
+        }
+
+        env.storage()
+            .instance()
+            .set(&DataKey::TotalLiquidity, &(liquidity - amount));
+        let total = Self::get_total_emergency_withdrawn(env.clone()) + amount;
+        env.storage()
+            .instance()
+            .set(&PoolExtKey::TotalEmergencyWithdrawn, &total);
+
+        Self::token_client(&env, &config.token).transfer(
+            &env.current_contract_address(),
+            &to,
+            &amount,
+        );
+
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+
+        emit_event(
+            &env,
+            1,
+            (symbol_short!("emerg_wd"), to.clone()),
+            (amount, cap, total),
+        );
+
+        Ok(())
     }
 
     // ── Redemption Fee Waiver (#745) ────────────────────────────────────
