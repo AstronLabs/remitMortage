@@ -76,6 +76,7 @@ import { adminLatencyRouter } from "./routes/adminLatency.js";
 import { adminDeadLetterRouter } from "./routes/adminDeadLetter.js";
 import { adminExportJobsRouter } from "./routes/adminExportJobs.js";
 import { adminReapplicationCooldownRouter } from "./routes/adminReapplicationCooldown.js";
+import { maintenanceBannerAdminRouter, maintenanceBannerPublicRouter } from "./routes/maintenanceBanner.js";
 import { errorHandler } from "./middleware/errorHandler.js";
 import { errorCatalogRouter } from "./routes/errorCatalog.js";
 import { sessionsRouter } from "./routes/sessions.js";
@@ -345,6 +346,7 @@ app.use("/api/health/rpc", rpcHealthRouter);
 app.use("/api/health", healthRouter);
 // Public, cache-backed up/down summary — no authentication, no internal detail.
 app.use("/api/status", statusRouter);
+app.use("/api/maintenance-banner", maintenanceBannerPublicRouter);
 app.use("/api/errors", errorCatalogRouter);
 app.use("/api/sessions", authMiddleware, readYourWritesMiddleware, sessionsRouter);
 app.use("/api/verification", verificationLimiter, verificationRouter);
@@ -389,6 +391,7 @@ app.use("/api/admin", authMiddleware, readYourWritesMiddleware, requireBoundDevi
 app.use("/api/admin", authMiddleware, readYourWritesMiddleware, requireBoundDevice(), sanctionsAdminRouter);
 app.use("/api/admin", authMiddleware, readYourWritesMiddleware, requireBoundDevice(), adminExportJobsRouter);
 app.use("/api/admin", authMiddleware, readYourWritesMiddleware, requireBoundDevice(), adminReapplicationCooldownRouter);
+app.use("/api/admin", authMiddleware, readYourWritesMiddleware, requireBoundDevice(), maintenanceBannerAdminRouter);
 app.use("/api/admin", adminAuthRouter);
 // Bare (no outer authMiddleware): impersonation/start and /end authenticate
 // via the admin's own token through requireAdmin regardless of whether an
