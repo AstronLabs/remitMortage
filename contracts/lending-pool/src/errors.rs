@@ -245,3 +245,22 @@ pub enum BatchYieldPayoutError {
     /// The batch has more entries than `MAX_YIELD_PAYOUT_BATCH_SIZE`.
     BatchTooLarge = 4,
 }
+
+/// Errors returned by `batch_add_to_whitelist` and
+/// `batch_remove_from_whitelist`. Kept apart from [`PoolError`] because that
+/// enum is at Soroban's 50-variant ceiling.
+#[contracterror]
+#[derive(Copy, Clone, Debug, Eq, PartialEq, PartialOrd, Ord)]
+#[repr(u32)]
+pub enum BatchWhitelistError {
+    /// The pool has not been initialized.
+    NotInitialized = 1,
+    /// The batch has no entries.
+    EmptyBatch = 2,
+    /// The batch has more entries than `MAX_WHITELIST_BATCH_SIZE`.
+    BatchTooLarge = 3,
+    /// The same address appears more than once in the batch.
+    DuplicateAddress = 4,
+    /// A removal names an address that is not on the whitelist.
+    NotWhitelisted = 5,
+}
