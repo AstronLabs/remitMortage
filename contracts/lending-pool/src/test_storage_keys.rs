@@ -11,7 +11,10 @@
 #![allow(unused_imports, unused_variables)]
 
 use crate::storage_key_check::{assert_storage_keys, key_cases};
+use crate::co_borrower::CoBorrowerKey;
 use crate::cooling_off::CoolingOffKey;
+use crate::cost_basis::CostBasisKey;
+use crate::deprecation::DeprecationKey;
 use crate::batched_migration::MigrationKey;
 use crate::early_exit_fee::EarlyExitKey;
 use crate::first_loss_reserve::FirstLossReserveKey;
@@ -170,6 +173,18 @@ fn test_storage_keys_do_not_collide() {
         TermLots(a.clone()),
         BonusOwed(a.clone()),
     ));
+    cases.extend(key_cases!(&env, CostBasisKey;
+        LotCount(a.clone()),
+        OpenCursor(a.clone()),
+        Lot(a.clone(), 7u32),
+    ));
+    cases.extend(key_cases!(&env, CoBorrowerKey;
+        CoBorrower(id.clone()),
+        Accepted(id.clone(), a.clone()),
+    ));
+    cases.extend(key_cases!(&env, DeprecationKey;
+        Notice(sym.clone()),
+    ));
     cases.extend(key_cases!(&env, HardshipExtensionKey;
         Used(id.clone()),
         HardshipApproved(id.clone()),
@@ -185,6 +200,9 @@ fn test_storage_keys_do_not_collide() {
             ("MigrationKey", include_str!("batched_migration.rs")),
             ("FirstLossReserveKey", include_str!("first_loss_reserve.rs")),
             ("CoolingOffKey", include_str!("cooling_off.rs")),
+            ("CostBasisKey", include_str!("cost_basis.rs")),
+            ("CoBorrowerKey", include_str!("co_borrower.rs")),
+            ("DeprecationKey", include_str!("deprecation.rs")),
             ("PauseReasonKey", include_str!("pause_reason.rs")),
             ("ReferralKey", include_str!("referral.rs")),
             ("ServicingKey", include_str!("servicing_transfer.rs")),

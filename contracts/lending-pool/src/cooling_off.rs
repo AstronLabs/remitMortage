@@ -114,6 +114,7 @@ impl LendingPoolContract {
         Self::set_debt_total_supply(&env, &entry.tranche, supply.saturating_sub(amount));
 
         record.deposited -= amount;
+        crate::cost_basis::consume_fifo(&env, &investor, amount);
         Self::set_investor(&env, &investor, &record);
         env.storage()
             .instance()

@@ -22,6 +22,9 @@ mod term_yield;
 mod hardship_extension;
 mod batched_migration;
 mod first_loss_reserve;
+mod co_borrower;
+mod cost_basis;
+mod deprecation;
 mod liquidity_reserve;
 mod pause_reason;
 mod referral;
@@ -160,6 +163,15 @@ mod bench_accrual;
 mod test_whitelist_expiry;
 
 #[cfg(test)]
+mod test_cost_basis;
+
+#[cfg(test)]
+mod test_co_borrower;
+
+#[cfg(test)]
+mod test_deprecation;
+
+#[cfg(test)]
 mod test_term_caps;
 
 #[cfg(test)]
@@ -199,8 +211,9 @@ mod test_early_exit_fee;
 mod test_emergency_withdraw;
 
 pub use crate::errors::{
-    BatchRepayError, BatchYieldPayoutError, EmergencyWithdrawError, LoanAssumptionError, PoolError,
-    RateAdjustmentError, WithdrawalQueueError,
+    BatchRepayError, BatchWhitelistError, BatchYieldPayoutError, EmergencyWithdrawError,
+    LoanAssumptionError, MigrationError, PoolError, RateAdjustmentError, TermYieldError,
+    WithdrawalQueueError,
 };
 pub use crate::term_yield::{TermLot, YieldTier};
 use crate::events::{emit_event, emit_event_with_legacy};
@@ -2415,6 +2428,7 @@ impl LendingPoolContract {
         let tranche = record.tranche.clone();
 
         record.deposited += amount;
+        cost_basis::record_lot(env, investor, amount);
 
         let debt_balance = Self::read_debt_balance(env, investor, &tranche) + amount;
         Self::set_debt_balance(env, investor, &tranche, debt_balance);
@@ -2967,6 +2981,7 @@ impl LendingPoolContract {
             }
             Self::check_deposit_caps(&env, &tranche, record.deposited, amount)?;
             record.deposited += amount;
+            cost_basis::record_lot(&env, &investor, amount);
             if tranche == Tranche::Junior {
                 record.first_loss_cap_bps = first_loss_cap_bps;
             }
@@ -3026,6 +3041,7 @@ impl LendingPoolContract {
         amount: i128,
         tranche: Tranche,
     ) -> Result<(), PoolError> {
+        deprecation::notice(&env, "deposit");
         Self::deposit_with_cap(env, investor, amount, tranche, None)
     }
 
@@ -3287,6 +3303,7 @@ impl LendingPoolContract {
             }
             Self::check_deposit_caps(&env, &tranche, record.deposited, amount)?;
             record.deposited += amount;
+            cost_basis::record_lot(&env, &investor, amount);
             Self::set_investor(&env, &investor, &record);
 
             // Record or update lockup position. A top-up never shortens an
@@ -3477,6 +3494,7 @@ impl LendingPoolContract {
         loan_id: BytesN<32>,
         principal: i128,
     ) -> Result<(), PoolError> {
+        deprecation::notice(&env, "request_loan");
         Self::check_function_not_paused(&env, PauseGroup::LoanRequests)?;
         Self::check_whitelist(&env, &borrower)?;
         borrower.require_auth();
@@ -3772,6 +3790,9 @@ impl LendingPoolContract {
         {
             return Err(PoolError::InvalidAmount);
         }
+
+        // A co-borrower loan only proceeds once both addresses accepted it.
+        co_borrower::require_all_accepted(&env, &loan_id, &loan.borrower)?;
 
         // Re-check the aggregate exposure cap at approval: other loans may
         // have been approved since this one was requested.
@@ -6888,6 +6909,10 @@ impl LendingPoolContract {
             ],
         );
 
+        // Joint liability: a co-borrower's collateral is seized as well.
+        let seized_amount =
+            seized_amount + co_borrower::seize_co_borrower_collateral(&env, &config.escrow, &loan_id);
+
         // Pay the keeper out of the seizure proceeds, never investor principal.
         let keeper_reward = match &keeper {
             Some(_) => Self::compute_keeper_reward(&env, seized_amount),
@@ -7117,9 +7142,11 @@ impl LendingPoolContract {
         }
 
         from_record.deposited -= amount;
+        cost_basis::consume_fifo(&env, &from, amount);
         from_record.claimed_yield = Self::current_yield_share(&env, from_record.deposited);
 
         to_record.deposited += amount;
+        cost_basis::record_lot(&env, &to, amount);
         to_record.claimed_yield = Self::current_yield_share(&env, to_record.deposited);
 
         Self::set_investor(&env, &from, &from_record);
@@ -7262,6 +7289,7 @@ impl LendingPoolContract {
             Self::set_debt_total_supply(&env, &record.tranche, debt_supply.saturating_sub(amount));
 
             record.deposited -= amount;
+            cost_basis::consume_fifo(&env, &investor, amount);
             Self::set_investor(&env, &investor, &record);
             early_exit_fee::consume(&env, &investor, early_portion);
             early_exit_fee::record_fee(&env, &investor, early_portion, early_exit_fee_amount);
