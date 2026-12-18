@@ -75,4 +75,6 @@ pub enum MilestoneError {
     InvalidMilestoneOrder = 33,
     /// A milestone that has been reached cannot be moved in the order.
     MilestoneOrderLocked = 34,
+    /// The milestone's deadline has not passed yet, so its default cannot apply.
+    DeadlineNotPassed = 35,
 }

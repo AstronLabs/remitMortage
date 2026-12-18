@@ -274,6 +274,7 @@ fn test_propose_milestone_creates_record() {
         &1_000i128,
         &evidence(&env),
         &cidv0(&env),
+        &DefaultResolution::Refund,
     );
 
     let record: MilestoneRecord = h.milestone.get_milestone(&pid);
@@ -300,6 +301,7 @@ fn test_propose_self_dealing_fails() {
         &1_000i128,
         &evidence(&env),
         &cidv0(&env),
+        &DefaultResolution::Refund,
     );
     assert_eq!(res, Err(Ok(MilestoneError::SelfDealingNotAllowed)));
 }
@@ -321,6 +323,7 @@ fn test_propose_non_self_dealing_succeeds() {
         &1_000i128,
         &evidence(&env),
         &cidv0(&env),
+        &DefaultResolution::Refund,
     );
 
     let record = h.milestone.get_milestone(&proposal_id(&env));
@@ -341,6 +344,7 @@ fn test_propose_zero_amount_fails() {
         &0i128,
         &evidence(&env),
         &cidv0(&env),
+        &DefaultResolution::Refund,
     );
     assert_eq!(res, Err(Ok(MilestoneError::InvalidAmount)));
 }
@@ -359,6 +363,7 @@ fn test_propose_zero_evidence_fails() {
         &1_000i128,
         &zero,
         &cidv0(&env),
+        &DefaultResolution::Refund,
     );
     assert_eq!(res, Err(Ok(MilestoneError::EvidenceRequired)));
 }
@@ -377,6 +382,7 @@ fn test_propose_duplicate_fails() {
         &1_000i128,
         &evidence(&env),
         &cidv0(&env),
+        &DefaultResolution::Refund,
     );
 
     let res = h.milestone.try_propose_milestone(
@@ -386,6 +392,7 @@ fn test_propose_duplicate_fails() {
         &1_000i128,
         &evidence(&env),
         &cidv0(&env),
+        &DefaultResolution::Refund,
     );
     assert_eq!(res, Err(Ok(MilestoneError::MilestoneExists)));
 }
@@ -406,6 +413,7 @@ fn test_approve_reaches_threshold() {
         &1_000i128,
         &evidence(&env),
         &cidv0(&env),
+        &DefaultResolution::Refund,
     );
 
     // First vote: still Proposed, votes == 1.
@@ -437,6 +445,7 @@ fn test_approve_by_non_approver_fails() {
         &1_000i128,
         &evidence(&env),
         &cidv0(&env),
+        &DefaultResolution::Refund,
     );
 
     // A random address that is not in the approver set cannot approve, even
@@ -460,6 +469,7 @@ fn test_approve_twice_by_same_approver_fails() {
         &1_000i128,
         &evidence(&env),
         &cidv0(&env),
+        &DefaultResolution::Refund,
     );
 
     let approver = h.approvers.get(0).unwrap();
@@ -498,6 +508,7 @@ fn test_release_disburses_via_cross_contract() {
         &amount,
         &evidence(&env),
         &cidv0(&env),
+        &DefaultResolution::Refund,
     );
     h.milestone
         .approve_milestone(&h.approvers.get(0).unwrap(), &pid);
@@ -531,6 +542,7 @@ fn test_release_before_approved_fails() {
         &1_000i128,
         &evidence(&env),
         &cidv0(&env),
+        &DefaultResolution::Refund,
     );
 
     // Only one of two required votes cast: still Proposed.
@@ -555,6 +567,7 @@ fn test_release_is_blocked_until_configured_timelock_elapses() {
         &1_000i128,
         &evidence(&env),
         &cidv0(&env),
+        &DefaultResolution::Refund,
     );
     h.milestone
         .approve_milestone(&h.approvers.get(0).unwrap(), &pid);
@@ -591,6 +604,7 @@ fn test_cannot_release_twice() {
         &amount,
         &evidence(&env),
         &cidv0(&env),
+        &DefaultResolution::Refund,
     );
     h.milestone
         .approve_milestone(&h.approvers.get(0).unwrap(), &pid);
@@ -627,6 +641,7 @@ fn test_release_exceeding_pool_cap_fails() {
         &1_000i128,
         &evidence(&env),
         &cidv0(&env),
+        &DefaultResolution::Refund,
     );
     h.milestone
         .approve_milestone(&h.approvers.get(0).unwrap(), &pid);
@@ -655,6 +670,7 @@ fn test_approve_requires_caller_auth() {
             &1_000i128,
             &evidence(&env),
             &cidv0(&env),
+            &DefaultResolution::Refund,
         );
         h
     };
@@ -681,6 +697,7 @@ fn test_dispute_approved_milestone() {
         &1_000i128,
         &evidence(&env),
         &cidv0(&env),
+        &DefaultResolution::Refund,
     );
 
     // Reach approval threshold
@@ -716,6 +733,7 @@ fn test_dispute_disbursed_milestone() {
         &amount,
         &evidence(&env),
         &cidv0(&env),
+        &DefaultResolution::Refund,
     );
 
     // Reach approval and then release
@@ -754,6 +772,7 @@ fn test_cannot_dispute_proposed_milestone() {
         &1_000i128,
         &evidence(&env),
         &cidv0(&env),
+        &DefaultResolution::Refund,
     );
 
     // Cannot dispute a milestone that is still Proposed
@@ -777,6 +796,7 @@ fn test_cannot_dispute_already_refunded_milestone() {
         &1_000i128,
         &evidence(&env),
         &cidv0(&env),
+        &DefaultResolution::Refund,
     );
 
     // Approve milestone
@@ -813,6 +833,7 @@ fn test_dispute_requires_governance_approval() {
         &1_000i128,
         &evidence(&env),
         &cidv0(&env),
+        &DefaultResolution::Refund,
     );
 
     // Approve milestone
@@ -841,6 +862,7 @@ fn test_disputed_milestone_prevents_release() {
         &1_000i128,
         &evidence(&env),
         &cidv0(&env),
+        &DefaultResolution::Refund,
     );
 
     // Approve milestone
@@ -882,6 +904,7 @@ fn test_propose_budget_change_creates_proposal() {
         &1_000i128,
         &evidence(&env),
         &cidv0(&env),
+        &DefaultResolution::Refund,
     );
 
     let ms_id = milestone_symbol(&env);
@@ -907,6 +930,7 @@ fn test_vote_budget_change_reaches_threshold_updates_amount() {
         &1_000i128,
         &evidence(&env),
         &cidv0(&env),
+        &DefaultResolution::Refund,
     );
 
     let ms_id = milestone_symbol(&env);
@@ -940,6 +964,7 @@ fn test_vote_budget_change_by_non_approver_fails() {
         &1_000i128,
         &evidence(&env),
         &cidv0(&env),
+        &DefaultResolution::Refund,
     );
 
     let ms_id = milestone_symbol(&env);
@@ -965,6 +990,7 @@ fn test_vote_budget_change_twice_fails() {
         &1_000i128,
         &evidence(&env),
         &cidv0(&env),
+        &DefaultResolution::Refund,
     );
 
     let ms_id = milestone_symbol(&env);
@@ -1006,6 +1032,7 @@ fn test_propose_budget_change_zero_amount_fails() {
         &1_000i128,
         &evidence(&env),
         &cidv0(&env),
+        &DefaultResolution::Refund,
     );
 
     let ms_id = milestone_symbol(&env);
@@ -1029,6 +1056,7 @@ fn test_propose_budget_change_duplicate_fails() {
         &1_000i128,
         &evidence(&env),
         &cidv0(&env),
+        &DefaultResolution::Refund,
     );
 
     let ms_id = milestone_symbol(&env);
@@ -1055,6 +1083,7 @@ fn test_propose_budget_change_on_approved_milestone_fails() {
         &1_000i128,
         &evidence(&env),
         &cidv0(&env),
+        &DefaultResolution::Refund,
     );
 
     // Approve the milestone first
@@ -1084,6 +1113,7 @@ fn test_vote_budget_change_on_executed_proposal_fails() {
         &1_000i128,
         &evidence(&env),
         &cidv0(&env),
+        &DefaultResolution::Refund,
     );
 
     let ms_id = milestone_symbol(&env);
@@ -1119,6 +1149,7 @@ fn test_budget_change_then_approve_and_release_uses_new_amount() {
         &1_000i128,
         &evidence(&env),
         &cidv0(&env),
+        &DefaultResolution::Refund,
     );
 
     // Change budget from 1_000 to 4_500.
@@ -1179,6 +1210,7 @@ fn test_release_milestone_blocked_when_reentrant_flag_set() {
         &500i128,
         &evidence(&env),
         &cidv0(&env),
+        &DefaultResolution::Refund,
     );
     h.milestone
         .approve_milestone(&h.approvers.get(0).unwrap(), &pid);
@@ -1217,6 +1249,7 @@ fn assert_all_approval_permutations_reach_consistent_quorum(approver_count: u32,
             &1_000i128,
             &evidence(&env),
             &cidv0(&env),
+            &DefaultResolution::Refund,
         );
 
         for offset in 0..threshold {
@@ -1256,6 +1289,7 @@ fn test_simultaneous_threshold_vote_does_not_overcount() {
         &750i128,
         &evidence(&env),
         &cidv0(&env),
+        &DefaultResolution::Refund,
     );
 
     // Two votes submitted back-to-back to simulate simultaneous quorum.
@@ -1293,6 +1327,7 @@ fn test_interleaved_approve_sequences_from_different_signers() {
         &500i128,
         &evidence(&env),
         &cidv0(&env),
+        &DefaultResolution::Refund,
     );
 
     // Signer 2 votes first, then signer 0 — order should not matter.
@@ -1329,6 +1364,7 @@ fn test_interleaved_approve_then_dispute_blocks_release() {
         &1_000i128,
         &evidence(&env),
         &cidv0(&env),
+        &DefaultResolution::Refund,
     );
 
     h.milestone
@@ -1364,6 +1400,7 @@ fn test_double_release_after_concurrent_quorum_is_idempotent() {
         &amount,
         &evidence(&env),
         &cidv0(&env),
+        &DefaultResolution::Refund,
     );
 
     h.milestone
@@ -1393,6 +1430,7 @@ fn test_release_milestone_succeeds_when_flag_is_clear() {
         &500i128,
         &evidence(&env),
         &cidv0(&env),
+        &DefaultResolution::Refund,
     );
     h.milestone
         .approve_milestone(&h.approvers.get(0).unwrap(), &pid);
@@ -1432,6 +1470,7 @@ fn setup_arbitration(
         &1_000i128,
         &evidence(env),
         &cidv0(env),
+        &DefaultResolution::Refund,
     );
     h.milestone
         .approve_milestone(&h.approvers.get(0).unwrap(), &pid);
@@ -1722,6 +1761,7 @@ fn propose_n(h: &Harness, n: u8) -> Vec<BytesN<32>> {
             &1_000i128,
             &evidence(&h.env),
             &cidv0(&h.env),
+            &DefaultResolution::Refund,
         );
         ids.push_back(pid);
     }
@@ -1799,6 +1839,7 @@ fn test_refund_after_full_completion() {
         &1_000i128,
         &evidence(&env),
         &cidv0(&env),
+        &DefaultResolution::Refund,
     );
     h.milestone
         .approve_milestone(&h.approvers.get(0).unwrap(), &pid);
@@ -1890,6 +1931,7 @@ fn test_zero_balance_refund_is_a_no_op_not_an_error() {
         &1_000i128,
         &evidence(&env),
         &cidv0(&env),
+        &DefaultResolution::Refund,
     );
     h.milestone
         .approve_milestone(&h.approvers.get(0).unwrap(), &pid);
@@ -1929,6 +1971,7 @@ fn test_waiving_a_disbursed_milestone_is_rejected() {
         &1_000i128,
         &evidence(&env),
         &cidv0(&env),
+        &DefaultResolution::Refund,
     );
     h.milestone
         .approve_milestone(&h.approvers.get(0).unwrap(), &pid);
@@ -1937,4 +1980,146 @@ fn test_waiving_a_disbursed_milestone_is_rejected() {
 
     let err = h.milestone.try_waive_milestone(&pid);
     assert_eq!(err, Err(Ok(MilestoneError::InvalidStatus)));
+}
+
+// ── Default resolution when a deadline passes with no action ────────────
+
+/// Proposes milestone `proposal_id(env)` for 1_000 with the given default and
+/// a deadline at ledger 500.
+fn propose_with_default(h: &Harness<'_>, default: DefaultResolution) -> BytesN<32> {
+    let pid = proposal_id(&h.env);
+    h.milestone.propose_milestone(
+        &h.contractor,
+        &pid,
+        &loan_id(&h.env),
+        &1_000i128,
+        &evidence(&h.env),
+        &cidv0(&h.env),
+        &default,
+    );
+    h.env.ledger().set_sequence_number(10);
+    h.milestone.set_milestone_deadline(&h.contractor, &pid, &500u32);
+    pid
+}
+
+#[test]
+fn test_default_release_pays_recipient_after_deadline() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let h = setup(&env, 2, 2, 5_000, 10_000);
+    let recipient = Address::generate(&env);
+    let pid = propose_with_default(&h, DefaultResolution::Release(recipient.clone()));
+
+    env.ledger().set_sequence_number(501);
+    h.milestone.apply_default_resolution(&pid);
+
+    assert_eq!(token::Client::new(&env, &h.token).balance(&recipient), 1_000);
+    assert_eq!(token::Client::new(&env, &h.token).balance(&h.contractor), 0);
+    let record = h.milestone.get_milestone(&pid);
+    assert_eq!(record.status, MilestoneStatus::Disbursed);
+    assert_eq!(record.released_amount, 1_000);
+    assert!(!record.bonus_awarded);
+
+    // Resolved: it cannot be resolved (or paid) a second time.
+    let again = h.milestone.try_apply_default_resolution(&pid);
+    assert_eq!(again, Err(Ok(MilestoneError::InvalidStatus)));
+    assert_eq!(h.pool.total_disbursed(), 1_000);
+}
+
+#[test]
+fn test_default_refund_closes_milestone_after_deadline() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let h = setup(&env, 2, 2, 5_000, 10_000);
+    let pid = propose_with_default(&h, DefaultResolution::Refund);
+
+    env.ledger().set_sequence_number(501);
+    h.milestone.apply_default_resolution(&pid);
+
+    assert_eq!(h.milestone.get_milestone(&pid).status, MilestoneStatus::Refunded);
+    assert_eq!(h.pool.total_disbursed(), 0);
+}
+
+#[test]
+fn test_default_cannot_apply_before_deadline() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let h = setup(&env, 2, 2, 5_000, 10_000);
+    let pid = propose_with_default(&h, DefaultResolution::Refund);
+
+    env.ledger().set_sequence_number(500);
+    let res = h.milestone.try_apply_default_resolution(&pid);
+    assert_eq!(res, Err(Ok(MilestoneError::DeadlineNotPassed)));
+    assert_eq!(h.milestone.get_milestone(&pid).status, MilestoneStatus::Proposed);
+}
+
+#[test]
+fn test_default_does_not_affect_milestone_released_normally_before_deadline() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let h = setup(&env, 2, 2, 5_000, 10_000);
+    let recipient = Address::generate(&env);
+    let pid = propose_with_default(&h, DefaultResolution::Release(recipient.clone()));
+
+    h.milestone.approve_milestone(&h.approvers.get(0).unwrap(), &pid);
+    h.milestone.approve_milestone(&h.approvers.get(1).unwrap(), &pid);
+    env.ledger().set_sequence_number(200);
+    h.milestone.release_milestone(&pid);
+
+    // Paid to the contractor as normal; the default recipient got nothing.
+    let token = token::Client::new(&env, &h.token);
+    assert_eq!(token.balance(&h.contractor), 1_000);
+    assert_eq!(token.balance(&recipient), 0);
+
+    // Even after the deadline passes, the default has nothing left to do.
+    env.ledger().set_sequence_number(501);
+    let res = h.milestone.try_apply_default_resolution(&pid);
+    assert_eq!(res, Err(Ok(MilestoneError::InvalidStatus)));
+    assert_eq!(h.milestone.get_milestone(&pid).status, MilestoneStatus::Disbursed);
+    assert_eq!(h.pool.total_disbursed(), 1_000);
+    assert_eq!(token.balance(&recipient), 0);
+}
+
+#[test]
+fn test_default_does_not_override_a_recorded_rejection() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let h = setup(&env, 2, 2, 5_000, 10_000);
+    let recipient = Address::generate(&env);
+    let pid = propose_with_default(&h, DefaultResolution::Release(recipient.clone()));
+
+    h.milestone.reject_milestone(&h.approvers.get(0).unwrap(), &pid);
+
+    env.ledger().set_sequence_number(501);
+    let res = h.milestone.try_apply_default_resolution(&pid);
+    assert_eq!(res, Err(Ok(MilestoneError::InvalidStatus)));
+    assert_eq!(h.milestone.get_milestone(&pid).status, MilestoneStatus::Rejected);
+    assert_eq!(token::Client::new(&env, &h.token).balance(&recipient), 0);
+}
+
+#[test]
+fn test_default_is_required_and_admin_controlled() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let h = setup(&env, 2, 2, 5_000, 10_000);
+    let pid = propose_with_default(&h, DefaultResolution::Refund);
+
+    // The stored default is exactly what was chosen at proposal time.
+    assert_eq!(h.milestone.get_milestone(&pid).default_resolution, DefaultResolution::Refund);
+
+    // The admin may change it while the milestone is still pending...
+    let recipient = Address::generate(&env);
+    h.milestone
+        .set_default_resolution(&pid, &DefaultResolution::Release(recipient.clone()));
+    assert_eq!(
+        h.milestone.get_milestone(&pid).default_resolution,
+        DefaultResolution::Release(recipient)
+    );
+
+    // ...but not once the milestone has been acted on.
+    h.milestone.reject_milestone(&h.approvers.get(0).unwrap(), &pid);
+    let res = h
+        .milestone
+        .try_set_default_resolution(&pid, &DefaultResolution::Refund);
+    assert_eq!(res, Err(Ok(MilestoneError::InvalidStatus)));
 }
