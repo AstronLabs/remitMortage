@@ -12,6 +12,7 @@ import { sendEmail, sendDepositReceipt, sendRepaymentReminder, sendLoanStatusUpd
 import { sendWebhook } from "./webhook.js";
 import { queueService } from "./queueService.js";
 import { getCurrentTenant } from "./tenant.js";
+import { isPhoneVerified } from "./phoneVerification.js";
 
 export type NotificationType = "EMAIL" | "WEBHOOK" | "SMS" | "PUSH";
 
@@ -584,7 +585,9 @@ export async function dispatchMaturityAlerts(
     dispatches.push(deliver(email, "EMAIL"));
   }
 
-  if (phone && channelEnabled("SMS", Boolean(smsAlerts))) {
+  // SMS never goes to a number that has not completed code verification
+  // (issue #1175), however the preference toggles are set.
+  if (phone && isPhoneVerified(preferences) && channelEnabled("SMS", Boolean(smsAlerts))) {
     dispatches.push(deliver(phone, "SMS"));
   }
 
