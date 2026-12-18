@@ -19,6 +19,7 @@ mod events;
 mod cooling_off;
 mod early_exit_fee;
 mod hardship_extension;
+mod first_loss_reserve;
 mod liquidity_reserve;
 mod pause_reason;
 mod referral;
@@ -60,6 +61,9 @@ mod test_batch_yield_payout;
 
 #[cfg(test)]
 mod test_whitelist_batch;
+
+#[cfg(test)]
+mod test_first_loss_reserve;
 
 #[cfg(test)]
 mod test_first_payment_grace_period;
@@ -4758,11 +4762,15 @@ impl LendingPoolContract {
             }
 
             if origination_fee > 0 {
-                token.transfer(
-                    &env.current_contract_address(),
-                    &config.treasury_address,
-                    &origination_fee,
-                );
+                // The reserve's share stays in the pool; the rest goes to the treasury.
+                let treasury_fee = first_loss_reserve::fund_from_fee(&env, origination_fee);
+                if treasury_fee > 0 {
+                    token.transfer(
+                        &env.current_contract_address(),
+                        &config.treasury_address,
+                        &treasury_fee,
+                    );
+                }
                 Self::add_loan_fee(&env, &loan_id, origination_fee);
             }
 
@@ -5001,11 +5009,15 @@ impl LendingPoolContract {
             }
 
             if origination_fee > 0 {
-                token.transfer(
-                    &env.current_contract_address(),
-                    &config.treasury_address,
-                    &origination_fee,
-                );
+                // The reserve's share stays in the pool; the rest goes to the treasury.
+                let treasury_fee = first_loss_reserve::fund_from_fee(&env, origination_fee);
+                if treasury_fee > 0 {
+                    token.transfer(
+                        &env.current_contract_address(),
+                        &config.treasury_address,
+                        &treasury_fee,
+                    );
+                }
                 Self::add_loan_fee(&env, &item.loan_id, origination_fee);
             }
             let recipient_amount = net_disbursement - premium;
@@ -6768,7 +6780,11 @@ impl LendingPoolContract {
         }
         let seized_amount = seized_amount - keeper_reward;
 
-        let net_loss = gross_loss.saturating_sub(seized_amount);
+        let total_net_loss = gross_loss.saturating_sub(seized_amount);
+
+        // The first-loss reserve absorbs the loss before any tranche is touched.
+        let reserve_absorbed = first_loss_reserve::absorb_loss(&env, total_net_loss);
+        let net_loss = total_net_loss - reserve_absorbed;
 
         // Collateral increases liquidity; unrecovered debt is removed from
         // pool liquidity and absorbed by tranches.
