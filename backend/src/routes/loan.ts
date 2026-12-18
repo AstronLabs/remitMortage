@@ -103,6 +103,11 @@ import type { AuthenticatedRequest } from "../middleware/auth.js";
 import { countryForBorrower, paymentCutoff } from "../services/businessCalendar.js";
 import { checkReapplicationCooldown } from "../services/reapplicationCooldown.js";
 import {
+  CoApplicantInvitationError,
+  createCoApplicantInvitation,
+  submitCoApplicantSection,
+} from "../services/coApplicantInvitations.js";
+import {
   decodeCursor,
   parsePageQuery,
   InvalidPaginationError,
@@ -175,7 +180,20 @@ function missingExpectedVersionResponse(res: Response) {
 // POST /api/loan/apply
 loanRouter.post("/apply", requireRpcAvailable(), idempotencyMiddleware, validatePositiveNumber("amount"), async (req, res) => {
   try {
-    const { borrowerAddress, amount, fullName, address, idDocumentNumber, taxId } = req.body ?? {};
+    const {
+      borrowerAddress,
+      amount,
+      fullName,
+      address,
+      idDocumentNumber,
+      taxId,
+      coApplicantEmail,
+      coApplicantPhone,
+    } = req.body ?? {};
+    const hasCoApplicant = coApplicantEmail !== undefined || coApplicantPhone !== undefined;
+    if (hasCoApplicant && coApplicantEmail !== undefined && coApplicantPhone !== undefined) {
+      return res.status(400).json({ error: "invalid_contact", message: "Provide either coApplicantEmail or coApplicantPhone" });
+    }
 
       if (!borrowerAddress) {
         return res.status(400).json({
@@ -184,6 +202,16 @@ loanRouter.post("/apply", requireRpcAvailable(), idempotencyMiddleware, validate
           message: "borrowerAddress is required",
         });
       }
+
+    if (
+      hasCoApplicant &&
+      (req as AuthenticatedRequest).user?.walletAddress !== borrowerAddress
+    ) {
+      return res.status(403).json({
+        error: "not_application_owner",
+        message: "Only the authenticated primary applicant can invite a co-applicant",
+      });
+    }
 
       try {
         StrKey.decodeEd25519PublicKey(borrowerAddress);
@@ -269,6 +297,13 @@ loanRouter.post("/apply", requireRpcAvailable(), idempotencyMiddleware, validate
     const app = await createApplication(borrowerAddress, String(amount), undefined, {
       channel, useProgress: (req as AuthenticatedRequest).user?.walletAddress === borrowerAddress,
     });
+    if (hasCoApplicant) {
+      const drafted = await updateApplication(app.id, { status: "Draft" });
+      if (!drafted) {
+        return res.status(404).json({ error: "application_not_found" });
+      }
+      app.status = drafted.status;
+    }
     if (taxId) {
       await recordApplicantTaxIdHash(borrowerAddress, String(taxId));
     }
@@ -281,6 +316,39 @@ loanRouter.post("/apply", requireRpcAvailable(), idempotencyMiddleware, validate
       logger.warn(
         `Application ${app.id} held for manual review: tax ID matches ${taxIdMatches.length} other applicant(s)`
       );
+    }
+
+    if (hasCoApplicant) {
+      if (dupStatus === "MANUAL_REVIEW") {
+        await prisma.loanApplication.update({
+          where: { id: app.id },
+          data: { manualReviewReason: "DUPLICATE_APPLICANT", version: { increment: 1 } },
+        });
+        app.manualReviewReason = "DUPLICATE_APPLICANT";
+      }
+      try {
+        const invitation = await createCoApplicantInvitation({
+          loanApplicationId: app.id,
+          inviterAddress: borrowerAddress,
+          email: coApplicantEmail,
+          phone: coApplicantPhone,
+        });
+        return res.status(201).json({
+          ...app,
+          duplicateCheck: dupDetails,
+          jointApplication: true,
+          coApplicantInvitation: { id: invitation.id, expiresAt: invitation.expiresAt },
+        });
+      } catch (error) {
+        if (error instanceof CoApplicantInvitationError) {
+          return res.status(error.status).json({
+            error: error.code,
+            message: error.message,
+            loanApplicationId: app.id,
+          });
+        }
+        throw error;
+      }
     }
 
     if (dupStatus === "MANUAL_REVIEW") {
@@ -321,6 +389,41 @@ loanRouter.post("/apply", requireRpcAvailable(), idempotencyMiddleware, validate
   } catch (error) {
     logger.error("Loan apply error", { error });
     return res.status(500).json({ error: "failed_to_create_application" });
+  }
+});
+
+loanRouter.post("/:id/co-applicant-invitation", async (req, res) => {
+  const inviterAddress = (req as AuthenticatedRequest).user?.walletAddress;
+  if (!inviterAddress) return res.status(401).json({ error: "unauthorized" });
+  try {
+    const invitation = await createCoApplicantInvitation({
+      loanApplicationId: String(req.params.id),
+      inviterAddress,
+      email: req.body?.email,
+      phone: req.body?.phone,
+    });
+    return res.status(201).json({ invitation });
+  } catch (error) {
+    if (error instanceof CoApplicantInvitationError) {
+      return res.status(error.status).json({ error: error.code, message: error.message });
+    }
+    logger.error("Co-applicant invitation failed", { error });
+    return res.status(500).json({ error: "co_applicant_invitation_failed" });
+  }
+});
+
+loanRouter.post("/co-applicant/submit", async (req, res) => {
+  const walletAddress = (req as AuthenticatedRequest).user?.walletAddress;
+  if (!walletAddress) return res.status(401).json({ error: "unauthorized" });
+  try {
+    const result = await submitCoApplicantSection(req.body?.token, walletAddress, req.body?.section);
+    return res.status(200).json({ applicationId: result.loanApplicationId, submittedAt: result.submittedAt });
+  } catch (error) {
+    if (error instanceof CoApplicantInvitationError) {
+      return res.status(error.status).json({ error: error.code, message: error.message });
+    }
+    logger.error("Co-applicant section submission failed", { error });
+    return res.status(500).json({ error: "co_applicant_submission_failed" });
   }
 });
 

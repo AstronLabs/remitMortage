@@ -551,6 +551,8 @@ model LoanApplication {
   servicer               String?
   servicerContact        String?
   servicingTransfers     LoanServicingTransfer[]
+  externalServicingEvents ExternalServicingEvent[]
+  coApplicantInvitation  CoApplicantInvitation?
   offeringWatches        OfferingWatch[]
   reviewStageTimers      LoanReviewStageTimer[]
 
@@ -638,6 +640,17 @@ enum ServicingTransferStatus {
   COMPLETED
 }
 
+enum CoApplicantContactType {
+  EMAIL
+  PHONE
+}
+
+enum CoApplicantInvitationStatus {
+  INVITED
+  SUBMITTED
+  EXPIRED
+}
+
 /// Append-only history of servicing rights transfers for a loan. Rows are
 /// never overwritten, so every prior servicer stays queryable.
 model LoanServicingTransfer {
@@ -664,6 +677,48 @@ model LoanServicingTransfer {
   @@index([loanApplicationId, createdAt])
   // Backs the job that applies due transfers: WHERE status = 'SCHEDULED' AND effectiveDate <= now()
   @@index([status, effectiveDate])
+}
+
+/// Idempotency and conflict record for changes imported from an external
+/// servicer. Conflicts are retained for review and never mutate the loan.
+model ExternalServicingEvent {
+  id                String          @id @default(uuid())
+  servicer          String
+  externalEventId   String
+  loanApplicationId String
+  loanApplication   LoanApplication @relation(fields: [loanApplicationId], references: [id], onDelete: Cascade)
+  fromStatus        String
+  toStatus          String
+  outcome           String
+  conflictReason    String?
+  occurredAt        DateTime?
+  createdAt         DateTime        @default(now())
+
+  @@unique([servicer, externalEventId])
+  @@index([outcome, createdAt])
+  @@index([loanApplicationId, createdAt])
+}
+
+/// One-time, expiring invitation for the co-applicant to submit their section
+/// from their own authenticated wallet session. Contact and form data are
+/// encrypted at rest; the raw invitation token is never persisted.
+model CoApplicantInvitation {
+  id                String                      @id @default(uuid())
+  loanApplicationId String                      @unique
+  loanApplication   LoanApplication             @relation(fields: [loanApplicationId], references: [id], onDelete: Cascade)
+  contactType       CoApplicantContactType
+  contactEnc        String
+  tokenHash         String                      @unique
+  status            CoApplicantInvitationStatus @default(INVITED)
+  invitedByAddress  String
+  submittedByWallet String?
+  sectionDataEnc    String?
+  expiresAt         DateTime
+  submittedAt       DateTime?
+  createdAt         DateTime                    @default(now())
+  updatedAt         DateTime                    @updatedAt
+
+  @@index([status, expiresAt])
 }
 
 enum AutoRejectionRuleType {
@@ -1078,6 +1133,8 @@ model WebhookSubscription {
   ownerAddress String?
   /// Payload contract selected by the subscriber. New subscriptions use v2.
   webhookSchemaVersion Int                       @default(2)
+  /// Optional per-topic allow-list of event subtype strings.
+  subtypeFilters Json?
   /// Set when the selected version is approaching removal.
   deprecationNotifiedAt DateTime?
   createdAt   DateTime                  @default(now())

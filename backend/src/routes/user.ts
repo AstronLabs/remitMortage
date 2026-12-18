@@ -18,6 +18,7 @@ import {
   parseAccessibilityPreference,
   setAccessibilityPreference,
 } from "../services/accessibilityPreference.js";
+import { getOnBehalfOfActionsForUser } from "../services/onBehalfOfActions.js";
 import logger from "../utils/logger.js";
 
 export const userRouter = Router();

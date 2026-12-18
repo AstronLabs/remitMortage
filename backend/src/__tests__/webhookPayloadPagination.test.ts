@@ -7,12 +7,14 @@
  */
 
 const findManyMock = jest.fn();
+const subscriptionUpdateMock = jest.fn();
 const addWebhookJobMock = jest.fn();
 
 jest.mock("../services/db.js", () => ({
   prisma: {
     webhookSubscription: {
       findMany: (...args: unknown[]) => findManyMock(...args),
+      update: (...args: unknown[]) => subscriptionUpdateMock(...args),
     },
   },
 }));
@@ -28,7 +30,11 @@ jest.mock("../config.js", () => ({
   loadConfig: () => ({ webhookMaxPayloadSize: TEST_MAX_PAYLOAD_SIZE }),
 }));
 
-import { dispatchEvent, paginateEventData } from "../services/webhook";
+import {
+  dispatchEvent,
+  paginateEventData,
+  updateSubscriptionSubtypeFilters,
+} from "../services/webhook";
 
 const BASE_FIELDS = { contractId: "CDUMMY", borrower: "GBORROWER", amount: "1000", ledger: 10 };
 
@@ -98,6 +104,10 @@ describe("dispatchEvent pagination fan-out", () => {
   beforeEach(() => {
     jest.clearAllMocks();
     addWebhookJobMock.mockResolvedValue({});
+    subscriptionUpdateMock.mockImplementation(async ({ data }: any) => ({
+      id: "sub-filtered",
+      subtypeFilters: data.subtypeFilters,
+    }));
   });
 
   it("enqueues one job for a small event (no pagination)", async () => {
@@ -131,5 +141,43 @@ describe("dispatchEvent pagination fan-out", () => {
       ([job]: any) => job.subscriptionId === "sub-1"
     );
     expect(sub1Calls).toHaveLength(pages.length);
+  });
+
+  it("filters only matching subtypes and preserves unfiltered delivery", async () => {
+    findManyMock.mockResolvedValue([
+      { id: "sub-match", url: "https://match.example/hook", secret: "enc", webhookSchemaVersion: 2, subtypeFilters: { deposit: ["payment_received"] } },
+      { id: "sub-no-match", url: "https://no-match.example/hook", secret: "enc", webhookSchemaVersion: 2, subtypeFilters: { deposit: ["escrow_funded"] } },
+      { id: "sub-unfiltered", url: "https://all.example/hook", secret: "enc", webhookSchemaVersion: 2 },
+    ]);
+
+    dispatchEvent("deposit", { ...BASE_FIELDS, subtype: "payment_received" });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+
+    expect(addWebhookJobMock.mock.calls.map(([job]: any) => job.subscriptionId).sort()).toEqual([
+      "sub-match",
+      "sub-unfiltered",
+    ]);
+  });
+
+  it("uses an updated filter on the next event", async () => {
+    findManyMock.mockResolvedValue([
+      { id: "sub-filtered", url: "https://filtered.example/hook", secret: "enc", webhookSchemaVersion: 2, subtypeFilters: { deposit: ["escrow_funded"] } },
+    ]);
+    dispatchEvent("deposit", { ...BASE_FIELDS, subtype: "payment_received" });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(addWebhookJobMock).not.toHaveBeenCalled();
+
+    await updateSubscriptionSubtypeFilters("sub-filtered", { deposit: ["payment_received"] });
+    findManyMock.mockResolvedValue([
+      { id: "sub-filtered", url: "https://filtered.example/hook", secret: "enc", webhookSchemaVersion: 2, subtypeFilters: { deposit: ["payment_received"] } },
+    ]);
+    dispatchEvent("deposit", { ...BASE_FIELDS, subtype: "payment_received" });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+
+    expect(subscriptionUpdateMock).toHaveBeenCalledWith({
+      where: { id: "sub-filtered" },
+      data: { subtypeFilters: { deposit: ["payment_received"] } },
+    });
+    expect(addWebhookJobMock).toHaveBeenCalledTimes(1);
   });
 });
