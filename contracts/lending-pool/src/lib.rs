@@ -19,6 +19,7 @@ mod events;
 mod cooling_off;
 mod early_exit_fee;
 mod hardship_extension;
+mod batched_migration;
 mod first_loss_reserve;
 mod liquidity_reserve;
 mod pause_reason;
@@ -64,6 +65,9 @@ mod test_whitelist_batch;
 
 #[cfg(test)]
 mod test_first_loss_reserve;
+
+#[cfg(test)]
+mod test_batched_migration;
 
 #[cfg(test)]
 mod test_first_payment_grace_period;
@@ -188,7 +192,8 @@ mod test_servicing_transfer;
 mod test_early_exit_fee;
 
 pub use crate::errors::{
-    BatchRepayError, BatchWhitelistError, BatchYieldPayoutError, LoanAssumptionError, PoolError, RateAdjustmentError,
+    BatchRepayError, BatchWhitelistError, BatchYieldPayoutError, LoanAssumptionError, MigrationError, PoolError,
+    RateAdjustmentError,
     WithdrawalQueueError,
 };
 use crate::events::{emit_event, emit_event_with_legacy};
@@ -4691,6 +4696,7 @@ impl LendingPoolContract {
         amount: i128,
     ) -> Result<(), PoolError> {
         Self::check_not_paused(&env)?;
+        batched_migration::require_complete(&env)?;
 
         let config = Self::read_config(&env)?;
         Self::authorize_admin_action(&env, &config.admin, "disburse");
@@ -4900,6 +4906,7 @@ impl LendingPoolContract {
     /// Admin-only. Returns the number of successfully disbursed loans.
     pub fn batch_disburse(env: Env, requests: Vec<BatchDisburseItem>) -> Result<u32, PoolError> {
         Self::check_not_paused(&env)?;
+        batched_migration::require_complete(&env)?;
         let config = Self::read_config(&env)?;
         Self::authorize_admin_action(&env, &config.admin, "batch_disburse");
 
@@ -6717,6 +6724,7 @@ impl LendingPoolContract {
     ) -> Result<(), PoolError> {
         let env = env.clone();
         let loan_id = loan_id.clone();
+        batched_migration::require_complete(&env)?;
 
         let mut loan = Self::read_loan(&env, &loan_id)?;
 

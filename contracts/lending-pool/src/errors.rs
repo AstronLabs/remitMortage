@@ -264,3 +264,20 @@ pub enum BatchWhitelistError {
     /// A removal names an address that is not on the whitelist.
     NotWhitelisted = 5,
 }
+
+/// Errors returned by the batched storage migration helper
+/// (`start_batched_migration`, `migration_step`). Kept apart from
+/// [`PoolError`] because that enum is at Soroban's 50-variant ceiling.
+#[contracterror]
+#[derive(Copy, Clone, Debug, Eq, PartialEq, PartialOrd, Ord)]
+#[repr(u32)]
+pub enum MigrationError {
+    /// The pool has not been initialized.
+    NotInitialized = 1,
+    /// A migration is already running; let it finish first.
+    AlreadyInProgress = 2,
+    /// No migration is running, so there is nothing to step.
+    NotInProgress = 3,
+    /// The batch size is zero or above `MAX_MIGRATION_BATCH_SIZE`.
+    InvalidBatchSize = 4,
+}
