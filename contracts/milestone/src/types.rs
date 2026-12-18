@@ -50,6 +50,19 @@ pub enum MilestoneStatus {
     Waived = 7,
 }
 
+/// What happens to a milestone's funds if its deadline passes with no
+/// completion or rejection recorded. Chosen explicitly for every milestone
+/// when it is proposed; there is no implicit default.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub enum DefaultResolution {
+    /// Release the milestone's remaining amount to this recipient.
+    Release(Address),
+    /// Refund: the milestone is closed and its allocation stays with the
+    /// lending pool.
+    Refund,
+}
+
 /// Milestone record stored on-chain.
 #[contracttype]
 #[derive(Clone, Debug, PartialEq)]
@@ -89,6 +102,10 @@ pub struct MilestoneRecord {
     pub was_resubmitted: bool,
     /// True once a performance bonus has been paid out for this milestone.
     pub bonus_awarded: bool,
+    /// Applied by `apply_default_resolution` once `deadline_ledger` passes
+    /// while the milestone is still `Proposed`. Never applies to a milestone
+    /// that was approved, rejected or otherwise acted on before then.
+    pub default_resolution: DefaultResolution,
 }
 
 /// A proposal to change the budget for an existing (pending) milestone.

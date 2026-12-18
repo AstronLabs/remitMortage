@@ -1454,3 +1454,19 @@ model AdminAssignment {
   roleName String
   role AdminRole @relation(fields: [roleName], references: [name])
 }
+
+/// A maintenance banner an admin scheduled for a future window (issue #1178).
+/// It is shown to everyone while `now` is inside [startsAt, endsAt), derived
+/// at read time, so no job has to toggle it. CANCELLED banners never show.
+model ScheduledMaintenanceBanner {
+  id        String   @id @default(uuid())
+  message   String
+  startsAt  DateTime
+  endsAt    DateTime
+  status    String   @default("SCHEDULED")
+  createdBy String
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([startsAt, endsAt])
+}

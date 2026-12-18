@@ -123,6 +123,7 @@ fn propose(env: &Env, f: &Fixture<'_>, n: u8, amount: i128) -> BytesN<32> {
         &amount,
         &bytes32(env, 9),
         &cid(env),
+        &::milestone::DefaultResolution::Refund,
     );
     pid
 }
@@ -179,6 +180,7 @@ fn representative(rec: &mut Recorder) {
             &1_000,
             &bytes32(&env, 9),
             &cid(&env),
+            &::milestone::DefaultResolution::Refund,
         )
     });
     rec.measure("milestone::approve_milestone", &env, || {

@@ -16,6 +16,8 @@ mod milestone_order;
 mod state_machine;
 mod types;
 
+pub use types::DefaultResolution;
+
 use crate::errors::MilestoneError;
 use crate::types::{
     ArbitrationConfig, BudgetChangeProposal, DataKey, DisputeOutcome, DisputeRecord,
@@ -258,7 +260,9 @@ impl MilestoneContract {
     }
 
     /// Propose a milestone completion for a loan. Stored in `Proposed` status
-    /// with zero votes. The contractor must authorize the proposal.
+    /// with zero votes. The contractor must authorize the proposal, and so
+    /// must the admin, because `default_resolution` (what happens if the
+    /// deadline passes with no action) is required and set explicitly here.
     pub fn propose_milestone(
         env: Env,
         contractor: Address,
@@ -267,11 +271,17 @@ impl MilestoneContract {
         amount: i128,
         evidence_hash: BytesN<32>,
         cid: Bytes,
+        default_resolution: DefaultResolution,
     ) -> Result<(), MilestoneError> {
         contractor.require_auth();
 
         // Ensure initialized.
         let config = Self::read_config(&env)?;
+
+        // The default is an admin decision, not the contractor's: a release
+        // default pays out without any approval vote, so the admin must
+        // co-sign the one that is set.
+        config.admin.require_auth();
 
         if amount <= 0 {
             return Err(MilestoneError::InvalidAmount);
@@ -323,6 +333,7 @@ impl MilestoneContract {
             deadline_ledger: created_ledger.saturating_add(DEFAULT_MILESTONE_DEADLINE_LEDGERS),
             was_resubmitted: false,
             bonus_awarded: false,
+            default_resolution,
         };
         Self::set_milestone(&env, &proposal_id, &record);
 
@@ -1127,6 +1138,84 @@ impl MilestoneContract {
             .publish((symbol_short!("ms_resub"),), (contractor, proposal_id));
 
         Ok(())
+    }
+
+    /// Admin changes what happens at the deadline for a milestone that is
+    /// still `Proposed`. Once it has been approved, rejected or otherwise
+    /// acted on the default no longer applies, so it can no longer change.
+    pub fn set_default_resolution(
+        env: Env,
+        proposal_id: BytesN<32>,
+        default_resolution: DefaultResolution,
+    ) -> Result<(), MilestoneError> {
+        let config = Self::read_config(&env)?;
+        config.admin.require_auth();
+
+        let mut record = Self::read_milestone(&env, &proposal_id)?;
+        if record.status != MilestoneStatus::Proposed {
+            return Err(MilestoneError::InvalidStatus);
+        }
+        record.default_resolution = default_resolution;
+        Self::set_milestone(&env, &proposal_id, &record);
+        Self::bump_instance(&env);
+
+        Ok(())
+    }
+
+    /// Resolve a milestone whose deadline passed with neither a completion
+    /// nor a rejection recorded, using the default chosen when it was
+    /// proposed. Callable by anyone once `deadline_ledger` has passed; a
+    /// milestone that was already approved, rejected, disputed or otherwise
+    /// resolved is never touched (`InvalidStatus`).
+    ///
+    /// `Release(recipient)` pays the full amount to the recipient through the
+    /// lending pool and marks the milestone `Disbursed` (no performance
+    /// bonus). `Refund` marks it `Refunded`; nothing was disbursed, so the
+    /// allocation simply stays with the pool. Emits `milestone/default`,
+    /// distinct from the normal completion and rejection events.
+    pub fn apply_default_resolution(
+        env: Env,
+        proposal_id: BytesN<32>,
+    ) -> Result<(), MilestoneError> {
+        let config = Self::read_config(&env)?;
+        Self::non_reentrant(&env, || {
+            let mut record = Self::read_milestone(&env, &proposal_id)?;
+            if record.status != MilestoneStatus::Proposed {
+                return Err(MilestoneError::InvalidStatus);
+            }
+            if env.ledger().sequence() <= record.deadline_ledger {
+                return Err(MilestoneError::DeadlineNotPassed);
+            }
+
+            let (outcome, recipient) = match record.default_resolution.clone() {
+                DefaultResolution::Release(recipient) => {
+                    let func: Symbol = symbol_short!("disburse");
+                    let args: Vec<Val> = vec![
+                        &env,
+                        record.loan_id.clone().into_val(&env),
+                        recipient.clone().into_val(&env),
+                        record.amount.into_val(&env),
+                    ];
+                    env.invoke_contract::<()>(&config.lending_pool, &func, args);
+                    record.released_amount = record.amount;
+                    record.status = MilestoneStatus::Disbursed;
+                    (symbol_short!("release"), Some(recipient))
+                }
+                DefaultResolution::Refund => {
+                    record.status = MilestoneStatus::Refunded;
+                    (symbol_short!("refund"), None)
+                }
+            };
+            Self::set_milestone(&env, &proposal_id, &record);
+
+            env.events().publish(
+                (symbol_short!("milestone"), symbol_short!("default")),
+                (proposal_id, outcome, recipient, record.amount),
+            );
+            Self::bump_instance(&env);
+
+            Ok(())
+        })
     }
 
     /// Admin waives a still-pending milestone: it will never be disbursed,

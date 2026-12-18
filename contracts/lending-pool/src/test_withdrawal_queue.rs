@@ -132,3 +132,82 @@ fn investor_can_cancel_their_own_queued_request() {
     let res = pool.client.try_cancel_withdrawal_request(&investor);
     assert_eq!(res.err().unwrap().unwrap(), WithdrawalQueueError::NotQueued);
 }
+
+#[test]
+fn cancelling_a_queued_request_restores_the_position_exactly() {
+    let env = Env::default();
+    let pool = setup(&env);
+    let investor = funded(&env, &pool, 100_000_0000000i128);
+    let borrower = Address::generate(&env);
+    let loan_id = BytesN::from_array(&env, &[75u8; 32]);
+
+    pool.client.deposit(&investor, &100_000_0000000i128, &Tranche::Senior);
+    pool.client.request_loan(&borrower, &loan_id, &95_000_0000000i128);
+    pool.client.approve_loan(&loan_id);
+
+    let before = pool.client.get_investor_info(&investor);
+    let withdrawable_before = pool.client.get_withdrawable_amount(&investor);
+
+    pool.client.request_withdrawal(&investor, &20_000_0000000i128);
+    pool.client.cancel_withdrawal_request(&investor);
+
+    // Exactly as if the request had never been made.
+    assert_eq!(pool.client.get_investor_info(&investor), before);
+    assert_eq!(pool.client.get_withdrawable_amount(&investor), withdrawable_before);
+    assert_eq!(pool.client.get_withdrawal_queue_len(), 0);
+
+    // And the investor can queue again, since the old request is gone.
+    assert!(!pool.client.request_withdrawal(&investor, &20_000_0000000i128));
+    assert_eq!(pool.client.get_withdrawal_queue_position(&investor), Some(0));
+}
+
+#[test]
+fn investor_cannot_cancel_a_request_they_did_not_submit() {
+    let env = Env::default();
+    let pool = setup(&env);
+    let investor_a = funded(&env, &pool, 60_000_0000000i128);
+    let investor_b = funded(&env, &pool, 40_000_0000000i128);
+    let borrower = Address::generate(&env);
+    let loan_id = BytesN::from_array(&env, &[76u8; 32]);
+
+    pool.client.deposit(&investor_a, &60_000_0000000i128, &Tranche::Senior);
+    pool.client.deposit(&investor_b, &40_000_0000000i128, &Tranche::Senior);
+    pool.client.request_loan(&borrower, &loan_id, &95_000_0000000i128);
+    pool.client.approve_loan(&loan_id);
+
+    pool.client.request_withdrawal(&investor_a, &20_000_0000000i128);
+    assert_eq!(pool.client.get_withdrawal_queue_len(), 1);
+
+    // B has no queued request, so B's cancel is rejected and A's is untouched.
+    let res = pool.client.try_cancel_withdrawal_request(&investor_b);
+    assert_eq!(res.err().unwrap().unwrap(), WithdrawalQueueError::NotQueued);
+    assert_eq!(pool.client.get_withdrawal_queue_len(), 1);
+    assert_eq!(pool.client.get_withdrawal_queue_position(&investor_a), Some(0));
+
+    // Even with their own request queued, B's cancel only ever removes B's.
+    pool.client.request_withdrawal(&investor_b, &10_000_0000000i128);
+    pool.client.cancel_withdrawal_request(&investor_b);
+    assert_eq!(pool.client.get_withdrawal_queue_len(), 1);
+    assert_eq!(pool.client.get_withdrawal_queue_position(&investor_a), Some(0));
+    assert_eq!(pool.client.get_withdrawal_queue_position(&investor_b), None);
+}
+
+#[test]
+fn cancel_requires_the_investors_own_authorization() {
+    let env = Env::default();
+    let pool = setup(&env);
+    let investor = funded(&env, &pool, 100_000_0000000i128);
+    let borrower = Address::generate(&env);
+    let loan_id = BytesN::from_array(&env, &[77u8; 32]);
+
+    pool.client.deposit(&investor, &100_000_0000000i128, &Tranche::Senior);
+    pool.client.request_loan(&borrower, &loan_id, &95_000_0000000i128);
+    pool.client.approve_loan(&loan_id);
+    pool.client.request_withdrawal(&investor, &20_000_0000000i128);
+
+    pool.client.cancel_withdrawal_request(&investor);
+    assert_eq!(
+        env.auths().last().map(|(addr, _)| addr.clone()),
+        Some(investor.clone())
+    );
+}
