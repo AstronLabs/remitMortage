@@ -4,7 +4,8 @@
 import express from "express";
 import request from "supertest";
 import { auditRouter } from "../routes/audit.js";
-import { logAudit } from "../services/audit.js";
+import { logAudit, logAdminConfigChange } from "../services/audit.js";
+import { chainEntries, verifyChain } from "../services/auditChain.js";
 import { prisma } from "../services/db.js";
 
 // Mock the entire db service so we can track prisma calls
@@ -199,5 +200,49 @@ describe("GET /api/audit-logs", () => {
       orderBy: [{ createdAt: "desc" }, { id: "desc" }],
       take: 21,
     });
+  });
+
+  it("includes admin configuration changes in the hash chain and detects tampering", async () => {
+    (prisma.auditLog.create as jest.Mock).mockResolvedValue({ id: "cfg-1" });
+    await logAdminConfigChange({
+      configKey: "feeCapBps",
+      previousValue: 250,
+      newValue: 300,
+      actorAddress: "GADMIN",
+    });
+
+    expect(prisma.auditLog.create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({
+          action: "admin.config.updated",
+          actorAddress: "GADMIN",
+        }),
+      })
+    );
+
+    const chained = chainEntries([
+      {
+        id: "1",
+        action: "loan.disbursed",
+        actorAddress: "G1",
+        metadata: { amount: 1000 },
+        createdAt: "2026-12-17T00:00:00.000Z",
+      },
+      {
+        id: "2",
+        action: "admin.config.updated",
+        actorAddress: "GADMIN",
+        metadata: { configKey: "feeCapBps", previousValue: 250, newValue: 300 },
+        createdAt: "2026-12-17T00:01:00.000Z",
+      },
+    ]);
+    expect(verifyChain(chained).ok).toBe(true);
+
+    const tampered = [...chained];
+    tampered[1] = {
+      ...tampered[1],
+      metadata: { ...tampered[1].metadata, newValue: 999 },
+    };
+    expect(verifyChain(tampered).ok).toBe(false);
   });
 });
