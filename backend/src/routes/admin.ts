@@ -68,6 +68,11 @@ import {
   type OnboardingStep,
 } from "../services/servicerOnboarding.js";
 import { listRateLimitBypasses } from "../services/rateLimitBypassAudit.js";
+import {
+  listVendorsDueOrOverdue,
+  recordVendorRiskReview,
+  type RiskReviewOutcome,
+} from "../services/vendorRiskReview.js";
 import { listAutoRejectionRules, createAutoRejectionRule, updateAutoRejectionRule } from "../services/autoRejectionRuleStore.js";
 import {
   getWebhookLatencyReport,
@@ -764,6 +769,22 @@ adminRouter.patch("/servicers/:servicer/onboarding-checklist", requireAdmin, (re
 
 adminRouter.get("/rate-limit-bypasses", requireAdmin, (_req: AuthenticatedRequest, res: Response) => {
   return res.json({ bypasses: listRateLimitBypasses() });
+});
+
+adminRouter.get("/vendors/risk-reviews/due", requireAdmin, (_req: AuthenticatedRequest, res: Response) => {
+  return res.json({ vendors: listVendorsDueOrOverdue() });
+});
+
+adminRouter.post("/vendors/:vendorId/risk-reviews", requireAdmin, (req: AuthenticatedRequest, res: Response) => {
+  const { outcome, reviewDate } = req.body as { outcome?: RiskReviewOutcome; reviewDate?: string };
+  if (!outcome || !["approved", "conditional", "rejected"].includes(outcome)) {
+    return res.status(400).json({ error: "invalid_review_outcome" });
+  }
+  const updated = recordVendorRiskReview(String(req.params.vendorId), outcome, reviewDate);
+  if (!updated) {
+    return res.status(404).json({ error: "vendor_not_found" });
+  }
+  return res.json(updated);
 });
 
 // ── Auto-rejection rules (configurable without redeploy) ─────────────────
