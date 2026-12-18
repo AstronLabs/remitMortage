@@ -13,6 +13,11 @@ import {
   createInAppNotification,
 } from "../services/db.js";
 import { dispatchMaturityAlerts } from "../services/notification.js";
+import {
+  confirmPhoneVerification,
+  PhoneVerificationError,
+  requestPhoneVerification,
+} from "../services/phoneVerification.js";
 import type { NotificationFrequency } from "../services/db.js";
 import {
   decodeCursor,
@@ -228,6 +233,57 @@ notificationsRouter.post("/preferences", async (req: Request, res: Response) => 
   } catch (error: any) {
     logger.error("[NotificationsRouter] Error saving preferences:", { error });
     return res.status(500).json({ error: "Failed to save notification preferences." });
+  }
+});
+
+function sendPhoneVerificationError(res: Response, error: unknown): Response | void {
+  if (!(error instanceof PhoneVerificationError)) return undefined;
+  const status = error.code === "rate_limited" ? 429 : 400;
+  if (error.retryAfterSeconds !== undefined) res.setHeader("Retry-After", String(error.retryAfterSeconds));
+  return res.status(status).json({
+    error: error.code,
+    message: error.message,
+    ...(error.retryAfterSeconds !== undefined ? { retryAfter: error.retryAfterSeconds } : {}),
+  });
+}
+
+/**
+ * POST /api/notifications/phone/verification
+ * Sends a one-time code by SMS to the given number. Rate-limited per number.
+ * Body: { address, phone }
+ */
+notificationsRouter.post("/phone/verification", async (req: Request, res: Response) => {
+  const { address, phone } = req.body ?? {};
+  if (!address || typeof address !== "string") {
+    return res.status(400).json({ error: "Address is required." });
+  }
+  try {
+    const { expiresAt } = await requestPhoneVerification(address, phone);
+    return res.status(202).json({ success: true, expiresAt });
+  } catch (error: any) {
+    if (sendPhoneVerificationError(res, error)) return;
+    logger.error("[NotificationsRouter] Error requesting phone verification:", { error });
+    return res.status(500).json({ error: "Failed to send verification code." });
+  }
+});
+
+/**
+ * POST /api/notifications/phone/verification/confirm
+ * Confirms the code and marks the number verified for SMS delivery.
+ * Body: { address, phone, code }
+ */
+notificationsRouter.post("/phone/verification/confirm", async (req: Request, res: Response) => {
+  const { address, phone, code } = req.body ?? {};
+  if (!address || typeof address !== "string") {
+    return res.status(400).json({ error: "Address is required." });
+  }
+  try {
+    const result = await confirmPhoneVerification(address, phone, code);
+    return res.json({ success: true, phone: result.phone, verifiedAt: result.verifiedAt });
+  } catch (error: any) {
+    if (sendPhoneVerificationError(res, error)) return;
+    logger.error("[NotificationsRouter] Error confirming phone verification:", { error });
+    return res.status(500).json({ error: "Failed to verify phone number." });
   }
 });
 

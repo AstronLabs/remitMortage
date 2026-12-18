@@ -27,6 +27,8 @@ function basePreferences(overrides: Record<string, unknown> = {}) {
   return {
     email: "borrower@example.com",
     phone: "+15550001111",
+    verifiedPhone: "+15550001111",
+    phoneVerifiedAt: new Date("2026-01-01T00:00:00Z"),
     emailAlerts: true,
     smsAlerts: false,
     escrowApproaching: true,

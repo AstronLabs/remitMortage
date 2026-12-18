@@ -37,6 +37,7 @@ import {
   registerLoginDevice,
 } from "../services/loginDeviceNotification.js";
 import { logAudit } from "../services/audit.js";
+import { sendStepUpCodeSms } from "../services/phoneVerification.js";
 import {
   TRUSTED_DEVICE_COOKIE,
   getTrustPeriodDays,
@@ -457,6 +458,10 @@ verificationRouter.post("/verify-ownership", verificationOwnershipRateLimiter, v
 
   if (locationCheck.requiresStepUp && !trustedDevice) {
     const stepUpCode = generateStepUpCode(walletAddress);
+    // Only ever texted to a verified number; an unverified one is never used.
+    await sendStepUpCodeSms(walletAddress, stepUpCode).catch((error) => {
+      logger.warn("Step-up SMS delivery failed", { error });
+    });
     await notifyLoginAnomaly(walletAddress, clientIp, locationCheck);
     res.status(202).json({
       verified: true,

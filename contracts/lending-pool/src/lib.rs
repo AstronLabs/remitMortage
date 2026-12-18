@@ -18,6 +18,7 @@ mod errors;
 mod events;
 mod cooling_off;
 mod early_exit_fee;
+mod term_yield;
 mod hardship_extension;
 mod liquidity_reserve;
 mod pause_reason;
@@ -180,13 +181,17 @@ mod test_servicing_transfer;
 #[cfg(test)]
 mod test_early_exit_fee;
 
+#[cfg(test)]
+mod test_term_yield;
+
 pub use crate::errors::{
     BatchRepayError, BatchYieldPayoutError, LoanAssumptionError, PoolError, RateAdjustmentError,
-    WithdrawalQueueError,
+    TermYieldError, WithdrawalQueueError,
 };
+pub use crate::term_yield::{TermLot, YieldTier};
 use crate::events::{emit_event, emit_event_with_legacy};
 pub use crate::types::{
-    AdminActionInfo, BatchDisburseItem, BatchRepayItem, BorrowRateCurve, CreditLine,
+    VoteWeightDecay, AdminActionInfo, BatchDisburseItem, BatchRepayItem, BorrowRateCurve, CreditLine,
     DailyRepaymentWindow, DataKey, DepositGraceLot, EarlyRepaymentFeeSchedule, FeatureKey,
     HalvingInfo, InvestorLockupPosition, InvestorRecord, LoanAssumptionRequest,
     LoanClosingStatement, LoanCollateralRecord, LoanIntroConfig, LoanOriginTerms, LoanPhase,
@@ -2786,6 +2791,20 @@ impl LendingPoolContract {
         tranche: Tranche,
         first_loss_cap_bps: Option<u32>,
     ) -> Result<(), PoolError> {
+        Self::deposit_impl(env, investor, amount, tranche, first_loss_cap_bps, None)
+    }
+
+    /// Shared deposit path. `term` is the yield tier chosen through
+    /// `deposit_with_term`; `None` is an ordinary deposit with no commitment
+    /// beyond the pool-wide early-exit period.
+    fn deposit_impl(
+        env: Env,
+        investor: Address,
+        amount: i128,
+        tranche: Tranche,
+        first_loss_cap_bps: Option<u32>,
+        term: Option<YieldTier>,
+    ) -> Result<(), PoolError> {
         Self::check_function_not_paused(&env, PauseGroup::Deposits)?;
         Self::check_not_retired(&env)?;
         Self::check_whitelist(&env, &investor)?;
@@ -2872,7 +2891,10 @@ impl LendingPoolContract {
             Self::refresh_utilization_auto_pause(&env);
 
             // Track this deposit's commitment period for the early-exit fee.
-            early_exit_fee::record_deposit(&env, &investor, amount);
+            match &term {
+                Some(tier) => term_yield::record_term_deposit(&env, &investor, amount, tier),
+                None => early_exit_fee::record_deposit(&env, &investor, amount),
+            }
 
             // Track this deposit's independent withdrawal grace window when enabled.
             let grace_ledgers = Self::read_withdrawal_grace_ledgers(&env);

@@ -245,3 +245,26 @@ pub enum BatchYieldPayoutError {
     /// The batch has more entries than `MAX_YIELD_PAYOUT_BATCH_SIZE`.
     BatchTooLarge = 4,
 }
+
+/// Errors returned by the term-based yield tiers (#1174). Kept apart from
+/// [`PoolError`] because that enum is at Soroban's 50-variant ceiling.
+#[contracterror]
+#[derive(Copy, Clone, Debug, Eq, PartialEq, PartialOrd, Ord)]
+#[repr(u32)]
+pub enum TermYieldError {
+    /// The pool has not been initialized.
+    NotInitialized = 101,
+    /// More tiers than `MAX_TERM_TIERS`.
+    TooManyTiers = 102,
+    /// A tier has a zero term.
+    InvalidTier = 103,
+    /// Tier terms are not strictly ascending, or a longer term pays a lower
+    /// rate than a shorter one.
+    TiersNotOrdered = 104,
+    /// A tier's rate is above `MAX_TERM_RATE_BPS`.
+    RateTooHigh = 105,
+    /// The chosen term does not match any configured tier.
+    UnknownTerm = 106,
+    /// No early-exit fee is configured, so a commitment would not be enforced.
+    EarlyExitFeeNotSet = 107,
+}
