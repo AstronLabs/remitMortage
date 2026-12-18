@@ -28,6 +28,7 @@ fn test_storage_keys_do_not_collide() {
         LastProposalId,
         Delegation(a.clone()),
         PowerSnapshot(7u32),
+        DelegationSnapshot(7u32),
     );
 
     assert_storage_keys("governance", &[("DataKey", include_str!("lib.rs"))], &cases);
