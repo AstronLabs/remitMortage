@@ -67,6 +67,7 @@ function eventDataSchema(): JsonObject {
       borrower: { type: "string", minLength: 1 },
       amount: { type: "string", pattern: "^-?\\d+(?:\\.\\d+)?$" },
       ledger: { type: "integer", minimum: 0 },
+      subtype: { type: "string", minLength: 1 },
       // Optional: present only for a batch event too large for one delivery
       // (issue #1100). Not in `required` — every existing event type keeps
       // validating exactly as before.

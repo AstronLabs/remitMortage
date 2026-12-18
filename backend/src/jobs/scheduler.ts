@@ -33,6 +33,7 @@ import { runAuditChainVerificationJob } from "./auditChainVerification.js";
 import { runOutboxCleanupOnce, runOutboxRelayOnce } from "./outboxRelay.js";
 import { runInvestorPositionReconciliation } from "./investorPositionReconciliation.js";
 import { runQueueFairnessRebalanceJob } from "./queueFairnessRebalance.js";
+import { runExternalServicerSync } from "../services/externalServicerSync.js";
 import { scheduledJob } from "../services/jobLeaderElection.js";
 
 let schedulerTask: ReturnType<typeof cron.schedule> | null = null;
@@ -64,6 +65,7 @@ let outboxRelayTask: ReturnType<typeof cron.schedule> | null = null;
 let outboxCleanupTask: ReturnType<typeof cron.schedule> | null = null;
 let investorPositionReconciliationTask: ReturnType<typeof cron.schedule> | null = null;
 let queueFairnessRebalanceTask: ReturnType<typeof cron.schedule> | null = null;
+let externalServicerSyncTask: ReturnType<typeof cron.schedule> | null = null;
 
 export function startScheduler() {
   if (schedulerTask) {
@@ -254,6 +256,16 @@ export function startScheduler() {
     }
   }), { timezone: "UTC" });
 
+  const externalServicerSyncSchedule =
+    process.env.EXTERNAL_SERVICER_SYNC_CRON_SCHEDULE || "*/15 * * * *";
+  externalServicerSyncTask = cron.schedule(externalServicerSyncSchedule, scheduledJob("external-servicer-sync", async () => {
+    try {
+      await runExternalServicerSync();
+    } catch (error) {
+      logger.error("[Scheduler] External servicer sync failed", { error });
+    }
+  }), { timezone: "UTC" });
+
   // Every 30 minutes: scan for table bloat and manually VACUUM critical tables
   const tableBloatSchedule = process.env.TABLE_BLOAT_MONITOR_CRON_SCHEDULE || "*/30 * * * *";
   tableBloatMonitorTask = cron.schedule(tableBloatSchedule, scheduledJob("table-bloat-monitor", async () => {
@@ -382,6 +394,10 @@ export function stopScheduler() {
   if (queueFairnessRebalanceTask) {
     queueFairnessRebalanceTask.stop();
     queueFairnessRebalanceTask = null;
+  }
+  if (externalServicerSyncTask) {
+    externalServicerSyncTask.stop();
+    externalServicerSyncTask = null;
   }
   console.log("[Scheduler] Stopped.");
 }

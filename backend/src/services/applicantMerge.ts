@@ -19,6 +19,7 @@ export interface MergeContext {
   actorAddress?: string | null;
   ipAddress?: string | null;
   reason?: string;
+  allowWalletMismatch?: boolean;
 }
 
 export interface MergeResult {
@@ -29,6 +30,9 @@ export interface MergeResult {
     verificationResults: number;
     kycDocuments: number;
     borrowerCredentials: number;
+    employmentVerifications: number;
+    scoreLineages: number;
+    applicantNotes: number;
   };
   duplicateDeletedAt: Date;
 }
@@ -65,6 +69,16 @@ export async function mergeApplicants(
   if (duplicate.deletedAt) {
     throw new MergeValidationError(409, "conflict", "duplicate applicant is already deleted");
   }
+  if (
+    primary.stellarAddress !== duplicate.stellarAddress &&
+    (ctx.allowWalletMismatch !== true || !ctx.reason?.trim())
+  ) {
+    throw new MergeValidationError(
+      409,
+      "wallet_mismatch_override_required",
+      "Merging applicants with different wallet addresses requires allowWalletMismatch=true and a reason"
+    );
+  }
 
   const result = await prisma.$transaction(async (tx: any) => {
     const loanRes = await tx.loanApplication.updateMany({
@@ -83,6 +97,18 @@ export async function mergeApplicants(
     });
 
     const bcRes = await tx.borrowerCredential.updateMany({
+      where: { applicantId: duplicateApplicantId },
+      data: { applicantId: primaryApplicantId },
+    });
+    const employmentRes = await tx.employmentVerification.updateMany({
+      where: { applicantId: duplicateApplicantId },
+      data: { applicantId: primaryApplicantId },
+    });
+    const lineageRes = await tx.scoreLineage.updateMany({
+      where: { applicantId: duplicateApplicantId },
+      data: { applicantId: primaryApplicantId },
+    });
+    const notesRes = await tx.applicantNote.updateMany({
       where: { applicantId: duplicateApplicantId },
       data: { applicantId: primaryApplicantId },
     });
@@ -105,22 +131,6 @@ export async function mergeApplicants(
       });
     }
 
-    // Re-point audit logs where actorAddress matches duplicate's stellarAddress (if any)
-    // This covers the only indexed applicant linkage on AuditLog; JSON metadata patching
-    // is handled via the explicit merge audit entry below which references both IDs.
-    if (duplicate.stellarAddress) {
-      // Best-effort: move actorAddress-scoped logs to primary's address
-      // If primary's address is the surviving identity, keep it; otherwise coalesce under primary
-      try {
-        await tx.auditLog.updateMany({
-          where: { actorAddress: duplicate.stellarAddress },
-          data: { actorAddress: primary.stellarAddress },
-        });
-      } catch {
-        // AuditLog update may fail on some adapters — non-fatal for merge
-      }
-    }
-
     const deleted = await tx.applicant.update({
       where: { id: duplicateApplicantId },
       data: { deletedAt: new Date(), updatedAt: new Date() },
@@ -141,6 +151,9 @@ export async function mergeApplicants(
             verificationResults: vrRes.count,
             kycDocuments: kycRes.count,
             borrowerCredentials: bcRes.count,
+            employmentVerifications: employmentRes.count,
+            scoreLineages: lineageRes.count,
+            applicantNotes: notesRes.count,
           },
           reason: ctx.reason ?? null,
           mergedAt: new Date().toISOString(),
@@ -156,6 +169,9 @@ export async function mergeApplicants(
         verificationResults: vrRes.count,
         kycDocuments: kycRes.count,
         borrowerCredentials: bcRes.count,
+        employmentVerifications: employmentRes.count,
+        scoreLineages: lineageRes.count,
+        applicantNotes: notesRes.count,
       },
       duplicateDeletedAt: deleted.deletedAt as Date,
     } satisfies MergeResult;

@@ -216,12 +216,13 @@ adminRouter.patch("/compliance/suspicious-activity/:id", requireAdmin, async (re
  *     security: [bearerAuth: []]
  */
 adminRouter.post("/applicants/merge", requireAdmin, async (req: AuthenticatedRequest, res: Response) => {
-  const { primaryApplicantId, duplicateApplicantId, reason } = req.body ?? {};
+  const { primaryApplicantId, duplicateApplicantId, reason, allowWalletMismatch } = req.body ?? {};
   try {
     const result = await mergeApplicants(primaryApplicantId, duplicateApplicantId, {
       actorAddress: req.user?.walletAddress ?? null,
       ipAddress: req.ip ?? null,
       reason: typeof reason === "string" ? reason : undefined,
+      allowWalletMismatch: allowWalletMismatch === true,
     });
     return res.status(200).json(result);
   } catch (err: any) {
@@ -709,6 +710,31 @@ adminRouter.get("/loans/:id/servicing-history", requireAdmin, async (req: Authen
   } catch (error) {
     logger.error("Loan servicing history error", { error });
     return res.status(500).json({ error: "failed_to_load_servicing_history" });
+  }
+});
+
+adminRouter.get("/servicer-sync/conflicts", requireAdmin, async (_req: AuthenticatedRequest, res: Response) => {
+  try {
+    const conflicts = await prisma.externalServicingEvent.findMany({
+      where: { outcome: "CONFLICT" },
+      orderBy: { createdAt: "desc" },
+      take: 100,
+      select: {
+        id: true,
+        servicer: true,
+        externalEventId: true,
+        loanApplicationId: true,
+        fromStatus: true,
+        toStatus: true,
+        conflictReason: true,
+        occurredAt: true,
+        createdAt: true,
+      },
+    });
+    return res.json({ conflicts });
+  } catch (error) {
+    logger.error("External servicing conflict query failed", { error });
+    return res.status(500).json({ error: "failed_to_load_servicer_sync_conflicts" });
   }
 });
 

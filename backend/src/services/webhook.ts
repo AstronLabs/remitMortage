@@ -41,6 +41,7 @@
  */
 
 import crypto from "crypto";
+import { Prisma } from "@prisma/client";
 import { prisma } from "./db.js";
 import logger from "../utils/logger.js";
 import { encrypt, decrypt } from "../utils/crypto.js";
@@ -112,6 +113,8 @@ export interface WebhookPayload {
     borrower: string;
     amount: string;
     ledger: number;
+    /** Optional event subtype used by subscription-level filters. */
+    subtype?: string;
     /**
      * Present only for an event carrying a list of affected records too
      * large to fit in one delivery (issue #1100) — each entry is one record;
@@ -150,6 +153,7 @@ export interface CreateSubscriptionInput {
   url: string;
   /** Defaults to ["all"] when omitted. */
   topics?: EventTopic[];
+  subtypeFilters?: Partial<Record<EventTopic, string[]>>;
   ownerAddress?: string;
   webhookSchemaVersion?: number;
   retryCount?: number;
@@ -198,7 +202,15 @@ export function paginateEventData(
   for (const record of records) {
     const candidate = [...current, record];
     const candidateSize = Buffer.byteLength(
-      JSON.stringify({ ...fixedFields, records: candidate }),
+      JSON.stringify({
+        ...fixedFields,
+        records: candidate,
+        pagination: {
+          eventId,
+          page: 1,
+          pageCount: records.length,
+        },
+      }),
       "utf8"
     );
     if (candidateSize > maxBytes && current.length > 0) {
@@ -472,6 +484,7 @@ export async function createSubscription(
       url: input.url,
       secret: encryptedSecret,
       topics,
+      subtypeFilters: input.subtypeFilters ?? undefined,
       ownerAddress: input.ownerAddress ?? null,
       webhookSchemaVersion: input.webhookSchemaVersion ?? CURRENT_WEBHOOK_SCHEMA_VERSION,
     },
@@ -500,6 +513,7 @@ export async function listSubscriptions(ownerAddress?: string): Promise<any[]> {
       label: true,
       url: true,
       topics: true,
+      subtypeFilters: true,
       status: true,
       ownerAddress: true,
       createdAt: true,
@@ -532,6 +546,7 @@ export async function getSubscription(id: string): Promise<any | null> {
       label: true,
       url: true,
       topics: true,
+      subtypeFilters: true,
       status: true,
       ownerAddress: true,
       createdAt: true,
@@ -575,6 +590,17 @@ export async function updateSubscriptionStatus(
           }
         : {}),
     },
+  });
+}
+
+/** Replace or clear a subscription's topic-specific subtype allow-lists. */
+export async function updateSubscriptionSubtypeFilters(
+  id: string,
+  subtypeFilters: Partial<Record<EventTopic, string[]>> | null
+): Promise<any> {
+  return prisma.webhookSubscription.update({
+    where: { id },
+    data: { subtypeFilters: subtypeFilters === null ? Prisma.DbNull : subtypeFilters },
   });
 }
 
@@ -791,6 +817,14 @@ async function _dispatchEventAsync(
   // Enqueue a BullMQ job per subscription per page for load-balanced delivery.
   const jobs: Array<{ subscriptionId: string; promise: Promise<unknown> }> = [];
   for (const sub of subscriptions as any[]) {
+    const filters = sub.subtypeFilters as Partial<Record<EventTopic, string[]>> | null | undefined;
+    const allowedSubtypes = filters?.[topic];
+    if (
+      Array.isArray(allowedSubtypes) &&
+      (!data.subtype || !allowedSubtypes.includes(data.subtype))
+    ) {
+      continue;
+    }
     const retryPolicy = resolveSubscriptionRetryPolicy(sub.id, {
       retryCount: sub.retryCount,
       backoffMs: sub.backoffMs,
