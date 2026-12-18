@@ -12,12 +12,15 @@
 
 use crate::storage_key_check::{assert_storage_keys, key_cases};
 use crate::cooling_off::CoolingOffKey;
+use crate::batched_migration::MigrationKey;
 use crate::early_exit_fee::EarlyExitKey;
+use crate::first_loss_reserve::FirstLossReserveKey;
 use crate::hardship_extension::HardshipExtensionKey;
 use crate::liquidity_reserve::ReserveKey;
 use crate::pause_reason::PauseReasonKey;
 use crate::referral::ReferralKey;
 use crate::servicing_transfer::ServicingKey;
+use crate::term_yield::TermYieldKey;
 use crate::types::{DataKey, FeatureKey, PauseGroup, Tranche};
 use soroban_sdk::{testutils::Address as _, Address, BytesN, Env, Symbol};
 
@@ -132,6 +135,13 @@ fn test_storage_keys_do_not_collide() {
     cases.extend(key_cases!(&env, ReserveKey;
         MinLiquidityReserveBps,
     ));
+    cases.extend(key_cases!(&env, MigrationKey;
+        State,
+    ));
+    cases.extend(key_cases!(&env, FirstLossReserveKey;
+        ShareBps,
+        Balance,
+    ));
     cases.extend(key_cases!(&env, CoolingOffKey;
         CoolingOffLedgers,
         FirstDeposit(a.clone()),
@@ -155,6 +165,11 @@ fn test_storage_keys_do_not_collide() {
         CommitmentLots(a.clone()),
         TotalEarlyExitFees,
     ));
+    cases.extend(key_cases!(&env, TermYieldKey;
+        Tiers,
+        TermLots(a.clone()),
+        BonusOwed(a.clone()),
+    ));
     cases.extend(key_cases!(&env, HardshipExtensionKey;
         Used(id.clone()),
         HardshipApproved(id.clone()),
@@ -167,12 +182,15 @@ fn test_storage_keys_do_not_collide() {
             ("DataKey", types_src),
             ("FeatureKey", types_src),
             ("ReserveKey", include_str!("liquidity_reserve.rs")),
+            ("MigrationKey", include_str!("batched_migration.rs")),
+            ("FirstLossReserveKey", include_str!("first_loss_reserve.rs")),
             ("CoolingOffKey", include_str!("cooling_off.rs")),
             ("PauseReasonKey", include_str!("pause_reason.rs")),
             ("ReferralKey", include_str!("referral.rs")),
             ("ServicingKey", include_str!("servicing_transfer.rs")),
             ("HardshipExtensionKey", include_str!("hardship_extension.rs")),
             ("EarlyExitKey", include_str!("early_exit_fee.rs")),
+            ("TermYieldKey", include_str!("term_yield.rs")),
         ],
         &cases,
     );

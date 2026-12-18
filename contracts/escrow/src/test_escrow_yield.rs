@@ -14,7 +14,7 @@ use crate::test_utils::{MockYieldVault, MockYieldVaultClient};
 use crate::types::{DataKey, EscrowConfig};
 use crate::{EscrowContract, EscrowContractClient};
 use soroban_sdk::{
-    testutils::Address as _,
+    testutils::{Address as _, Ledger as _},
     token::{Client as TokenClient, StellarAssetClient},
     Address, Env, Symbol,
 };

@@ -5,6 +5,7 @@ import { Router } from "express";
 import { prisma } from "../services/db.js";
 import { authMiddleware, AuthenticatedRequest } from "../middleware/auth.js";
 import { requireWorkspaceAccess } from "../middleware/workspaceAccess.js";
+import { idempotencyMiddleware } from "../middleware/idempotency.js";
 
 export const workspaceRouter = Router();
 
@@ -30,7 +31,7 @@ function normalizeRole(role: unknown): "OWNER" | "BUILDER" | "VIEWER" {
 
 workspaceRouter.use(authMiddleware);
 
-workspaceRouter.post("/", async (req: AuthenticatedRequest, res) => {
+workspaceRouter.post("/", idempotencyMiddleware, async (req: AuthenticatedRequest, res) => {
   try {
     const { name, slug } = req.body ?? {};
 

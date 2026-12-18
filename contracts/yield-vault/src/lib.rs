@@ -10,7 +10,18 @@ mod storage_key_check;
 #[cfg(test)]
 mod test_storage_keys;
 
-use soroban_sdk::{contract, contractimpl, contracttype, symbol_short, token, Address, Env};
+use soroban_sdk::{
+    contract, contracterror, contractimpl, contracttype, symbol_short, token, Address, Env,
+};
+
+/// Errors returned by the yield vault.
+#[contracterror]
+#[derive(Copy, Clone, Debug, Eq, PartialEq, PartialOrd, Ord)]
+#[repr(u32)]
+pub enum VaultError {
+    /// `initialize` was called on an already-initialized vault.
+    AlreadyInitialized = 1,
+}
 
 /// Ledger constant for compound/year calculations (6 months = 518,400 ledgers, 1 year = 1,036,800 ledgers).
 const LEDGERS_PER_YEAR: u64 = 1_036_800;
@@ -179,9 +190,14 @@ impl YieldVaultContract {
 #[contractimpl]
 impl YieldVaultContract {
     /// Initialize the yield vault with a underlying token and annual yield (in bps, e.g. 500 = 5% APY).
-    pub fn initialize(env: Env, admin: Address, token: Address, apy_bps: u32) {
+    pub fn initialize(
+        env: Env,
+        admin: Address,
+        token: Address,
+        apy_bps: u32,
+    ) -> Result<(), VaultError> {
         if env.storage().instance().has(&DataKey::Admin) {
-            panic!("already initialized");
+            return Err(VaultError::AlreadyInitialized);
         }
         admin.require_auth();
 
@@ -193,6 +209,7 @@ impl YieldVaultContract {
         env.storage()
             .instance()
             .set(&DataKey::LastAccrualLedger, &env.ledger().sequence());
+        Ok(())
     }
 
     /// Accrue interest based on whole compounding periods elapsed since
@@ -848,6 +865,28 @@ mod test {
     /// Tolerance, in stroops, allowed for integer-rounding drift in
     /// proportional yield-sharing calculations.
     const STROOP_TOLERANCE: i128 = 1;
+
+    #[test]
+    fn second_initialize_fails_gracefully_and_leaves_state_untouched() {
+        let env = Env::default();
+        let (admin, token, client) = setup(&env, 500);
+        let assets_before = client.get_total_assets();
+        let shares_before = client.get_total_shares();
+
+        let other = Address::generate(&env);
+        let other_token = Address::generate(&env);
+        assert_eq!(
+            client.try_initialize(&other, &other_token, &9_000),
+            Err(Ok(VaultError::AlreadyInitialized))
+        );
+        assert_eq!(
+            client.try_initialize(&admin, &token, &500),
+            Err(Ok(VaultError::AlreadyInitialized))
+        );
+
+        assert_eq!(client.get_total_assets(), assets_before);
+        assert_eq!(client.get_total_shares(), shares_before);
+    }
 
     fn setup(env: &Env, apy_bps: u32) -> (Address, Address, YieldVaultContractClient<'_>) {
         // `withdraw` mints simulated yield directly to the vault via the

@@ -5,6 +5,7 @@ import PDFDocument from "pdfkit";
 import crypto from "crypto";
 import { RemittanceAnalysis } from "./stellar.js";
 import { DEFAULT_TENANT_ID, getCurrentTenant } from "./tenant.js";
+import { watermarkIfSensitive, type PdfExportKind, type PdfExportRequester } from "./pdfWatermark.js";
 
 export interface VerificationReport {
   reportId: string;
@@ -32,10 +33,14 @@ export function hashReportContent(
  *
  * @param report  The full report object including metadata and analysis.
  * @param stream  A writable stream (e.g. express Response) to pipe the PDF into.
+ * @param options Export classification; a sensitive `exportKind` with a
+ *                `requester` watermarks every page (issue #1182). The default,
+ *                a routine verification report, is never watermarked.
  */
 export function streamVerificationPdf(
   report: VerificationReport,
-  stream: NodeJS.WritableStream
+  stream: NodeJS.WritableStream,
+  options: { exportKind?: PdfExportKind; requester?: PdfExportRequester; compress?: boolean } = {}
 ): void {
   const { reportId, generatedAt, analysis, reportHash } = report;
   const tenant = getCurrentTenant();
@@ -44,6 +49,7 @@ export function streamVerificationPdf(
   const doc = new PDFDocument({
     size: "A4",
     margin: 50,
+    compress: options.compress ?? true,
     info: {
       Title: `${tenant.name} Verification Report`,
       Author: `${tenant.name} Protocol`,
@@ -52,6 +58,7 @@ export function streamVerificationPdf(
   });
 
   doc.pipe(stream);
+  watermarkIfSensitive(doc, options.exportKind ?? "verification_report", options.requester);
 
   // ── Header / Branding ────────────────────────────────────────────────
   doc

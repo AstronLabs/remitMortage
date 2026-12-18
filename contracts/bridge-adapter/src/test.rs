@@ -27,6 +27,31 @@ fn lock_mint_and_burn_use_the_bridge_interface() {
     assert_eq!(client.get_state().total_burned, 100);
 }
 
+#[test]
+fn second_initialize_fails_gracefully_and_leaves_state_untouched() {
+    let env = Env::default();
+    let admin = Address::generate(&env);
+    let contract_id = env.register(StellarBridgeAdapter, ());
+    let client = StellarBridgeAdapterClient::new(&env, &contract_id);
+
+    client.initialize(&admin, &10, &1_000, &vec![&env, symbol_short!("ethereum")]);
+    let state_before = client.get_state();
+
+    let other = Address::generate(&env);
+    assert_eq!(
+        client.try_initialize(&other, &1, &9, &vec![&env, symbol_short!("solana")]),
+        Err(Ok(BridgeError::AlreadyInitialized))
+    );
+
+    assert_eq!(client.get_state(), state_before);
+    env.as_contract(&contract_id, || {
+        assert_eq!(StellarBridgeAdapter::get_admin(&env), admin);
+        let config = StellarBridgeAdapter::get_config(&env);
+        assert_eq!(config.min_lock_amount, 10);
+        assert_eq!(config.max_lock_amount, 1_000);
+    });
+}
+
 /// Runs the generic, trait-level compliance suite against the shipped stub,
 /// proving the suite is reusable by any `BridgeAdapter` implementation.
 #[test]

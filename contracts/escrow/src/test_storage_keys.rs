@@ -11,6 +11,7 @@
 #![allow(unused_imports, unused_variables)]
 
 use crate::storage_key_check::{assert_storage_keys, key_cases};
+use crate::asset_deposit::AssetDepositKey;
 use crate::funding_source::FundingSourceKey;
 use crate::types::DataKey;
 use soroban_sdk::{testutils::Address as _, Address, BytesN, Env, Symbol};
@@ -61,12 +62,16 @@ fn test_storage_keys_do_not_collide() {
         TaggedDepositCount(a.clone(), sym.clone()),
         DepositSource(a.clone(), sym.clone(), 7u32),
     ));
+    cases.extend(key_cases!(&env, AssetDepositKey;
+        DepositAsset(a.clone()),
+    ));
 
     assert_storage_keys(
         "escrow",
         &[
             ("DataKey", include_str!("types.rs")),
             ("FundingSourceKey", include_str!("funding_source.rs")),
+            ("AssetDepositKey", include_str!("asset_deposit.rs")),
         ],
         &cases,
     );

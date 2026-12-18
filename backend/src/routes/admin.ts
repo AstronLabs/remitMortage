@@ -61,6 +61,18 @@ import {
   ServicingTransferError,
 } from "../services/loanServicing.js";
 import { getLoanServicerScorecard, getServicerPerformanceSummary } from "../services/servicerScorecard.js";
+import {
+  getServicerChecklist,
+  REQUIRED_ONBOARDING_STEPS,
+  updateServicerChecklistStep,
+  type OnboardingStep,
+} from "../services/servicerOnboarding.js";
+import { listRateLimitBypasses } from "../services/rateLimitBypassAudit.js";
+import {
+  listVendorsDueOrOverdue,
+  recordVendorRiskReview,
+  type RiskReviewOutcome,
+} from "../services/vendorRiskReview.js";
 import { listAutoRejectionRules, createAutoRejectionRule, updateAutoRejectionRule } from "../services/autoRejectionRuleStore.js";
 import {
   getWebhookLatencyReport,
@@ -735,6 +747,44 @@ adminRouter.get("/servicers/:servicer/scorecard", requireAdmin, async (req: Auth
     logger.error("Servicer performance summary error", { error });
     return res.status(500).json({ error: "failed_to_load_servicer_summary" });
   }
+});
+
+adminRouter.get("/servicers/:servicer/onboarding-checklist", requireAdmin, (req: AuthenticatedRequest, res: Response) => {
+  return res.json(getServicerChecklist(String(req.params.servicer)));
+});
+
+adminRouter.patch("/servicers/:servicer/onboarding-checklist", requireAdmin, (req: AuthenticatedRequest, res: Response) => {
+  const { step, completed } = req.body as { step?: string; completed?: boolean };
+  if (!step || !REQUIRED_ONBOARDING_STEPS.includes(step as OnboardingStep) || typeof completed !== "boolean") {
+    return res.status(400).json({ error: "invalid_onboarding_step" });
+  }
+  const checklist = updateServicerChecklistStep(
+    String(req.params.servicer),
+    step as OnboardingStep,
+    completed,
+    req.user?.id ?? "admin",
+  );
+  return res.json(checklist);
+});
+
+adminRouter.get("/rate-limit-bypasses", requireAdmin, (_req: AuthenticatedRequest, res: Response) => {
+  return res.json({ bypasses: listRateLimitBypasses() });
+});
+
+adminRouter.get("/vendors/risk-reviews/due", requireAdmin, (_req: AuthenticatedRequest, res: Response) => {
+  return res.json({ vendors: listVendorsDueOrOverdue() });
+});
+
+adminRouter.post("/vendors/:vendorId/risk-reviews", requireAdmin, (req: AuthenticatedRequest, res: Response) => {
+  const { outcome, reviewDate } = req.body as { outcome?: RiskReviewOutcome; reviewDate?: string };
+  if (!outcome || !["approved", "conditional", "rejected"].includes(outcome)) {
+    return res.status(400).json({ error: "invalid_review_outcome" });
+  }
+  const updated = recordVendorRiskReview(String(req.params.vendorId), outcome, reviewDate);
+  if (!updated) {
+    return res.status(404).json({ error: "vendor_not_found" });
+  }
+  return res.json(updated);
 });
 
 // ── Auto-rejection rules (configurable without redeploy) ─────────────────
