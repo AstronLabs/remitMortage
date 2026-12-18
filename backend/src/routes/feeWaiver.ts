@@ -29,12 +29,13 @@ import {
   FeeWaiverError,
 } from "../services/feeWaiver.js";
 import logger from "../utils/logger.js";
+import { idempotencyMiddleware } from "../middleware/idempotency.js";
 
 export const feeWaiverLoanRouter = Router({ mergeParams: true });
 export const feeWaiverAdminRouter = Router();
 
 // ── Borrower: file a hardship waiver request ──────────────────────────
-feeWaiverLoanRouter.post("/:id/waiver-requests", async (req: AuthenticatedRequest, res: Response) => {
+feeWaiverLoanRouter.post("/:id/waiver-requests", idempotencyMiddleware, async (req: AuthenticatedRequest, res: Response) => {
   const loanId = String(req.params?.id ?? "");
   const owned = await requireLoanOwnership(req, res, loanId);
   if (!owned) return;

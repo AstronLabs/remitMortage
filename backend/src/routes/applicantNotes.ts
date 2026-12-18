@@ -5,6 +5,7 @@ import { Router } from "express";
 import { requireAdmin, type AuthenticatedRequest } from "../middleware/auth.js";
 import { prisma } from "../services/db.js";
 import { getAccessibilityPreferenceForApplicant } from "../services/accessibilityPreference.js";
+import { idempotencyMiddleware } from "../middleware/idempotency.js";
 
 // Prisma excludes relations from every default applicant projection.
 export const applicantNotesRouter = Router();
@@ -31,7 +32,7 @@ applicantNotesRouter.get("/:id/accessibility-preference", async (req, res, next)
   } catch (error) { next(error); }
 });
 
-applicantNotesRouter.post("/:id/notes", async (req: AuthenticatedRequest, res, next) => {
+applicantNotesRouter.post("/:id/notes", idempotencyMiddleware, async (req: AuthenticatedRequest, res, next) => {
   const author = req.user?.walletAddress;
   if (req.adminAuth?.via !== "session" || !author) {
     res.status(403).json({ error: "staff_session_required" });
