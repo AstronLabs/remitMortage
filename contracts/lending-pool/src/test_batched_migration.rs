@@ -9,6 +9,7 @@
 
 use super::*;
 use crate::batched_migration::MigrationStatus;
+use crate::errors::MigrationError;
 use crate::test_support::{funded, setup, Pool};
 use soroban_sdk::{testutils::Address as _, Address, BytesN, Env, Vec};
 
