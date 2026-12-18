@@ -884,6 +884,11 @@ pub enum PoolExtKey {
     /// weight. Absent means decay is disabled and every position votes at
     /// full weight.
     VoteWeightDecay,
+    /// Admin-set maximum amount a single `emergency_withdraw` call may move.
+    /// Absent or `0` means emergency withdrawals are disabled.
+    EmergencyWithdrawCap,
+    /// Lifetime amount moved out of the pool by `emergency_withdraw`.
+    TotalEmergencyWithdrawn,
     /// Id of the fee schedule version currently in force. Absent means `0`.
     CurrentFeeScheduleVersion,
     /// A fee schedule version, keyed by its id. Versions are never removed,

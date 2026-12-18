@@ -53,6 +53,9 @@ mod test_attestor_change_timelock;
 mod beneficiary_tests;
 
 #[cfg(test)]
+mod test_change_beneficiary;
+
+#[cfg(test)]
 mod test_scheduled_release;
 
 #[cfg(test)]
@@ -1221,6 +1224,12 @@ impl EscrowContract {
 
             let current_ledger = env.ledger().sequence();
 
+            // Funds are leaving (or rolling over from) this escrow: lock the
+            // beneficiary for the rest of its life, rollover included.
+            let lock_key = DataKey::BeneficiaryLocked(borrower.clone(), goal_id.clone());
+            env.storage().persistent().set(&lock_key, &true);
+            Self::extend_persistent_ttl(&env, &lock_key);
+
             if record.auto_rollover {
                 // Auto-rollover: seed new cycle with matured balance
                 record.start_ledger = current_ledger;
@@ -1675,6 +1684,55 @@ impl EscrowContract {
         emit_event(&env, 1, (symbol_short!("benefic"), goal_id), (borrower, beneficiary));
         Self::extend_instance_ttl(&env);
         Ok(())
+    }
+
+    /// Change the beneficiary of an escrow that has not released any funds.
+    ///
+    /// The depositor (the goal's owner) must authorize the call and a
+    /// beneficiary must already be set for the goal. Once `release` has paid
+    /// out, or rolled over, any of the escrow, the beneficiary is locked for
+    /// good and this fails with `AlreadyReleased`. Emits `ben_chg` carrying
+    /// the owner, the old beneficiary and the new one.
+    pub fn change_beneficiary(
+        env: Env,
+        borrower: Address,
+        goal_id: Symbol,
+        new_beneficiary: Address,
+    ) -> Result<(), EscrowError> {
+        borrower.require_auth();
+        Self::check_not_paused(&env)?;
+        if new_beneficiary == borrower {
+            return Err(EscrowError::UnauthorizedBeneficiary);
+        }
+        if Self::is_beneficiary_locked(env.clone(), borrower.clone(), goal_id.clone()) {
+            return Err(EscrowError::AlreadyReleased);
+        }
+        let key = DataKey::Beneficiary(borrower.clone(), goal_id.clone());
+        let old_beneficiary: Address = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .ok_or(EscrowError::BeneficiaryNotConfigured)?;
+        env.storage().persistent().set(&key, &new_beneficiary);
+        Self::extend_persistent_ttl(&env, &key);
+        Self::owner_activity(&env, &borrower, &goal_id);
+        emit_event(
+            &env,
+            1,
+            (symbol_short!("ben_chg"), goal_id),
+            (borrower, old_beneficiary, new_beneficiary),
+        );
+        Self::extend_instance_ttl(&env);
+        Ok(())
+    }
+
+    /// Whether funds have been released from this escrow, permanently
+    /// locking its beneficiary.
+    pub fn is_beneficiary_locked(env: Env, borrower: Address, goal_id: Symbol) -> bool {
+        env.storage()
+            .persistent()
+            .get(&DataKey::BeneficiaryLocked(borrower, goal_id))
+            .unwrap_or(false)
     }
 
     pub fn remove_beneficiary(

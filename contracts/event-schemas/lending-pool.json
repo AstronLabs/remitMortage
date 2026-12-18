@@ -307,6 +307,32 @@
         "version": 1
       }
     ],
+    "co_borrower_default": [
+      {
+        "topicArgs": [
+          "loan_id"
+        ],
+        "dataKind": "tuple",
+        "data": [
+          "co_borrower",
+          "seized"
+        ],
+        "version": 1
+      }
+    ],
+    "co_borrower_set": [
+      {
+        "topicArgs": [
+          "loan_id"
+        ],
+        "dataKind": "tuple",
+        "data": [
+          "borrower",
+          "co_borrower"
+        ],
+        "version": 1
+      }
+    ],
     "collateral_released": [
       {
         "topicArgs": [
@@ -317,6 +343,46 @@
           "borrower",
           "releasable",
           "remaining_collateral",
+          "loan_seq"
+        ],
+        "version": 1
+      }
+    ],
+    "collateral_sub_approved": [
+      {
+        "topicArgs": [
+          "loan_id"
+        ],
+        "dataKind": "tuple",
+        "data": [
+          "existing_value",
+          "new_value",
+          "loan_seq"
+        ],
+        "version": 1
+      }
+    ],
+    "collateral_sub_proposed": [
+      {
+        "topicArgs": [
+          "loan_id"
+        ],
+        "dataKind": "tuple",
+        "data": [
+          "new_amount",
+          "new_asset_class",
+          "loan_seq"
+        ],
+        "version": 1
+      }
+    ],
+    "collateral_sub_rejected": [
+      {
+        "topicArgs": [
+          "loan_id"
+        ],
+        "dataKind": "value",
+        "data": [
           "loan_seq"
         ],
         "version": 1
@@ -334,6 +400,16 @@
           "remaining_collateral",
           "ratio_bps",
           "loan_seq"
+        ],
+        "version": 1
+      }
+    ],
+    "cool_off_set": [
+      {
+        "topicArgs": [],
+        "dataKind": "value",
+        "data": [
+          "ledgers"
         ],
         "version": 1
       }
@@ -453,6 +529,30 @@
         "version": 1
       }
     ],
+    "early_exit_cfg": [
+      {
+        "topicArgs": [],
+        "dataKind": "tuple",
+        "data": [
+          "min_commitment_ledgers",
+          "fee_bps"
+        ],
+        "version": 1
+      }
+    ],
+    "early_exit_fee": [
+      {
+        "topicArgs": [
+          "investor"
+        ],
+        "dataKind": "tuple",
+        "data": [
+          "early",
+          "fee"
+        ],
+        "version": 1
+      }
+    ],
     "early_fee_set": [
       {
         "topicArgs": [],
@@ -465,6 +565,20 @@
         "version": 1
       }
     ],
+    "emerg_wd": [
+      {
+        "topicArgs": [
+          "to"
+        ],
+        "dataKind": "tuple",
+        "data": [
+          "amount",
+          "cap",
+          "total"
+        ],
+        "version": 1
+      }
+    ],
     "emrg_inj": [
       {
         "topicArgs": [],
@@ -473,6 +587,16 @@
           "proposal_id",
           "insurance",
           "amount"
+        ],
+        "version": 1
+      }
+    ],
+    "emwd_cap": [
+      {
+        "topicArgs": [],
+        "dataKind": "value",
+        "data": [
+          "cap"
         ],
         "version": 1
       }
@@ -500,6 +624,16 @@
           "fee",
           "duration_months",
           "loan_seq"
+        ],
+        "version": 1
+      }
+    ],
+    "fb_oracle_set": [
+      {
+        "topicArgs": [],
+        "dataKind": "value",
+        "data": [
+          "oracle"
         ],
         "version": 1
       }
@@ -566,6 +700,76 @@
         "version": 1
       }
     ],
+    "first_dep_cxl": [
+      {
+        "topicArgs": [
+          "investor"
+        ],
+        "dataKind": "value",
+        "data": [
+          "amount"
+        ],
+        "version": 1
+      }
+    ],
+    "flr_absorbed": [
+      {
+        "topicArgs": [],
+        "dataKind": "tuple",
+        "data": [
+          "absorbed",
+          "remaining"
+        ],
+        "version": 1
+      }
+    ],
+    "flr_funded": [
+      {
+        "topicArgs": [],
+        "dataKind": "tuple",
+        "data": [
+          "share",
+          "balance"
+        ],
+        "version": 1
+      }
+    ],
+    "flr_share_set": [
+      {
+        "topicArgs": [],
+        "dataKind": "value",
+        "data": [
+          "share_bps"
+        ],
+        "version": 1
+      }
+    ],
+    "fn_deprec_set": [
+      {
+        "topicArgs": [
+          "function"
+        ],
+        "dataKind": "tuple",
+        "data": [
+          "replacement",
+          "removal_ledger"
+        ],
+        "version": 1
+      }
+    ],
+    "fn_deprecated": [
+      {
+        "topicArgs": [
+          "name"
+        ],
+        "dataKind": "tuple",
+        "data": [
+          "replacement",
+          "removal_ledger"
+        ],
+        "version": 1
+      }
+    ],
     "fn_pause_set": [
       {
         "topicArgs": [
@@ -575,6 +779,16 @@
         "data": [
           "paused",
           "admin"
+        ],
+        "version": 1
+      }
+    ],
+    "fp_grace": [
+      {
+        "topicArgs": [],
+        "dataKind": "value",
+        "data": [
+          "grace_ledgers"
         ],
         "version": 1
       }
@@ -632,6 +846,29 @@
           "epoch_fired",
           "multiplier",
           "new_last_halving - (epochs_elapsed - i - 1) * interval"
+        ],
+        "version": 1
+      }
+    ],
+    "hardship_appr": [
+      {
+        "topicArgs": [
+          "loan_id"
+        ],
+        "dataKind": "tuple",
+        "data": [],
+        "version": 1
+      }
+    ],
+    "hardship_ext": [
+      {
+        "topicArgs": [
+          "loan_id"
+        ],
+        "dataKind": "tuple",
+        "data": [
+          "additional_months",
+          "new_monthly_amount"
         ],
         "version": 1
       }
@@ -821,6 +1058,38 @@
         "version": 1
       }
     ],
+    "mig_done": [
+      {
+        "topicArgs": [],
+        "dataKind": "tuple",
+        "data": [
+          "total"
+        ],
+        "version": 1
+      }
+    ],
+    "mig_start": [
+      {
+        "topicArgs": [],
+        "dataKind": "tuple",
+        "data": [
+          "total",
+          "batch_size"
+        ],
+        "version": 1
+      }
+    ],
+    "mig_step": [
+      {
+        "topicArgs": [],
+        "dataKind": "tuple",
+        "data": [
+          "cursor",
+          "total"
+        ],
+        "version": 1
+      }
+    ],
     "migrate": [
       {
         "topicArgs": [],
@@ -855,6 +1124,16 @@
         "version": 1
       }
     ],
+    "oracle_fb": [
+      {
+        "topicArgs": [],
+        "dataKind": "value",
+        "data": [
+          "fallback"
+        ],
+        "version": 1
+      }
+    ],
     "oracle_set": [
       {
         "topicArgs": [],
@@ -872,6 +1151,16 @@
         "data": [
           "previous_bps",
           "new_bps"
+        ],
+        "version": 1
+      }
+    ],
+    "pause_reason": [
+      {
+        "topicArgs": [],
+        "dataKind": "value",
+        "data": [
+          "code as u32"
         ],
         "version": 1
       }
@@ -928,6 +1217,17 @@
       }
     ],
     "pool_paused": [
+      {
+        "topicArgs": [],
+        "dataKind": "tuple",
+        "data": [
+          "admin",
+          "env.ledger().sequence()"
+        ],
+        "version": 1
+      }
+    ],
+    "pool_retired": [
       {
         "topicArgs": [],
         "dataKind": "tuple",
@@ -1084,6 +1384,41 @@
         "version": 1
       }
     ],
+    "referral_bps_set": [
+      {
+        "topicArgs": [],
+        "dataKind": "value",
+        "data": [
+          "bps"
+        ],
+        "version": 1
+      }
+    ],
+    "referral_credit": [
+      {
+        "topicArgs": [
+          "investor",
+          "referrer"
+        ],
+        "dataKind": "value",
+        "data": [
+          "credit"
+        ],
+        "version": 1
+      }
+    ],
+    "referrer_set": [
+      {
+        "topicArgs": [
+          "investor"
+        ],
+        "dataKind": "value",
+        "data": [
+          "referrer"
+        ],
+        "version": 1
+      }
+    ],
     "refi_requested": [
       {
         "topicArgs": [],
@@ -1153,6 +1488,16 @@
         "version": 2
       }
     ],
+    "reserve_set": [
+      {
+        "topicArgs": [],
+        "dataKind": "value",
+        "data": [
+          "reserve_bps"
+        ],
+        "version": 1
+      }
+    ],
     "rpy_cap": [
       {
         "topicArgs": [],
@@ -1193,6 +1538,19 @@
           "borrower",
           "loan_id",
           "loan_seq"
+        ],
+        "version": 1
+      }
+    ],
+    "servicing_xfer": [
+      {
+        "topicArgs": [
+          "loan_id"
+        ],
+        "dataKind": "tuple",
+        "data": [
+          "new_servicer",
+          "fee_bps"
         ],
         "version": 1
       }
@@ -1369,6 +1727,18 @@
         "version": 1
       }
     ],
+    "set_vdcy": [
+      {
+        "topicArgs": [],
+        "dataKind": "tuple",
+        "data": [
+          "grace_ledgers",
+          "decay_ledgers",
+          "floor_bps"
+        ],
+        "version": 1
+      }
+    ],
     "set_vreg": [
       {
         "topicArgs": [],
@@ -1389,6 +1759,16 @@
         "version": 1
       }
     ],
+    "svc_fee_cap_set": [
+      {
+        "topicArgs": [],
+        "dataKind": "value",
+        "data": [
+          "bps"
+        ],
+        "version": 1
+      }
+    ],
     "term_cap": [
       {
         "topicArgs": [],
@@ -1396,6 +1776,70 @@
         "data": [
           "tier",
           "max_months"
+        ],
+        "version": 1
+      }
+    ],
+    "term_deposit": [
+      {
+        "topicArgs": [
+          "investor"
+        ],
+        "dataKind": "tuple",
+        "data": [
+          "amount",
+          "term_ledgers",
+          "rate_bps"
+        ],
+        "version": 1
+      }
+    ],
+    "term_paid": [
+      {
+        "topicArgs": [
+          "investor"
+        ],
+        "dataKind": "value",
+        "data": [
+          "payout"
+        ],
+        "version": 1
+      }
+    ],
+    "term_tiers_set": [
+      {
+        "topicArgs": [],
+        "dataKind": "tuple",
+        "data": [
+          "new_tiers.len()",
+          "admin"
+        ],
+        "version": 1
+      }
+    ],
+    "terms_accepted": [
+      {
+        "topicArgs": [
+          "loan_id"
+        ],
+        "dataKind": "tuple",
+        "data": [
+          "signer",
+          "fully_accepted"
+        ],
+        "version": 1
+      }
+    ],
+    "tranche_migrated": [
+      {
+        "topicArgs": [
+          "loan_id"
+        ],
+        "dataKind": "tuple",
+        "data": [
+          "source_symbol",
+          "destination_symbol",
+          "loan_seq"
         ],
         "version": 1
       }
@@ -1466,6 +1910,38 @@
         "dataKind": "value",
         "data": [
           "threshold_bps"
+        ],
+        "version": 1
+      }
+    ],
+    "wd_cancel": [
+      {
+        "topicArgs": [],
+        "dataKind": "value",
+        "data": [
+          "investor"
+        ],
+        "version": 1
+      }
+    ],
+    "wd_claim": [
+      {
+        "topicArgs": [],
+        "dataKind": "tuple",
+        "data": [
+          "investor",
+          "amount"
+        ],
+        "version": 1
+      }
+    ],
+    "wd_queued": [
+      {
+        "topicArgs": [],
+        "dataKind": "tuple",
+        "data": [
+          "investor",
+          "amount"
         ],
         "version": 1
       }

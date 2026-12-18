@@ -38,6 +38,7 @@ fn test_storage_keys_do_not_collide() {
         PendingAdmin,
         LendingPool,
         Beneficiary(a.clone(), sym.clone()),
+        BeneficiaryLocked(a.clone(), sym.clone()),
         BeneficiaryList(a.clone(), sym.clone()),
         LastOwnerActivity(a.clone(), sym.clone()),
         BeneficiaryClaimed(a.clone(), sym.clone()),

@@ -264,8 +264,49 @@ pub enum EmergencyWithdrawError {
     InsufficientLiquidity = 5,
 }
 
-/// Errors returned by `batch_add_to_whitelist` / `batch_remove_from_whitelist`.
-/// Kept apart from [`PoolError`] because that enum is at Soroban's 50-variant ceiling.
+/// Errors returned by the term-based yield tiers (#1174). Kept apart from
+/// [`PoolError`] because that enum is at Soroban's 50-variant ceiling.
+#[contracterror]
+#[derive(Copy, Clone, Debug, Eq, PartialEq, PartialOrd, Ord)]
+#[repr(u32)]
+pub enum TermYieldError {
+    /// The pool has not been initialized.
+    NotInitialized = 101,
+    /// More tiers than `MAX_TERM_TIERS`.
+    TooManyTiers = 102,
+    /// A tier has a zero term.
+    InvalidTier = 103,
+    /// Tier terms are not strictly ascending, or a longer term pays a lower
+    /// rate than a shorter one.
+    TiersNotOrdered = 104,
+    /// A tier's rate is above `MAX_TERM_RATE_BPS`.
+    RateTooHigh = 105,
+    /// The chosen term does not match any configured tier.
+    UnknownTerm = 106,
+    /// No early-exit fee is configured, so a commitment would not be enforced.
+    EarlyExitFeeNotSet = 107,
+}
+
+/// Errors returned by the batched storage migration helper
+/// (`start_batched_migration`, `migration_step`). Kept apart from
+/// [`PoolError`] because that enum is at Soroban's 50-variant ceiling.
+#[contracterror]
+#[derive(Copy, Clone, Debug, Eq, PartialEq, PartialOrd, Ord)]
+#[repr(u32)]
+pub enum MigrationError {
+    /// The pool has not been initialized.
+    NotInitialized = 1,
+    /// A migration is already running; let it finish first.
+    AlreadyInProgress = 2,
+    /// No migration is running, so there is nothing to step.
+    NotInProgress = 3,
+    /// The batch size is zero or above `MAX_MIGRATION_BATCH_SIZE`.
+    InvalidBatchSize = 4,
+}
+
+/// Errors returned by `batch_add_to_whitelist` and
+/// `batch_remove_from_whitelist`. Kept apart from [`PoolError`] because that
+/// enum is at Soroban's 50-variant ceiling.
 #[contracterror]
 #[derive(Copy, Clone, Debug, Eq, PartialEq, PartialOrd, Ord)]
 #[repr(u32)]
@@ -274,46 +315,10 @@ pub enum BatchWhitelistError {
     NotInitialized = 1,
     /// The batch has no entries.
     EmptyBatch = 2,
-    /// The batch has more entries than the maximum batch size.
+    /// The batch has more entries than `MAX_WHITELIST_BATCH_SIZE`.
     BatchTooLarge = 3,
     /// The same address appears more than once in the batch.
     DuplicateAddress = 4,
-    /// An address to remove is not on the whitelist.
+    /// A removal names an address that is not on the whitelist.
     NotWhitelisted = 5,
-}
-
-/// Errors returned by the batched storage migration helper.
-#[contracterror]
-#[derive(Copy, Clone, Debug, Eq, PartialEq, PartialOrd, Ord)]
-#[repr(u32)]
-pub enum MigrationError {
-    /// The pool has not been initialized.
-    NotInitialized = 1,
-    /// A migration is already running.
-    AlreadyInProgress = 2,
-    /// No migration is running.
-    NotInProgress = 3,
-    /// The batch size is zero or above the maximum.
-    InvalidBatchSize = 4,
-}
-
-/// Errors returned by the term-yield tier functions.
-#[contracterror]
-#[derive(Copy, Clone, Debug, Eq, PartialEq, PartialOrd, Ord)]
-#[repr(u32)]
-pub enum TermYieldError {
-    /// The pool has not been initialized.
-    NotInitialized = 1,
-    /// A tier is malformed (zero term or rate).
-    InvalidTier = 2,
-    /// Tiers are not in strictly increasing term order.
-    TiersNotOrdered = 3,
-    /// More tiers were supplied than the maximum.
-    TooManyTiers = 4,
-    /// A tier rate exceeds the maximum allowed.
-    RateTooHigh = 5,
-    /// The requested term matches no configured tier.
-    UnknownTerm = 6,
-    /// No early-exit fee is configured for the term lock.
-    EarlyExitFeeNotSet = 7,
 }
