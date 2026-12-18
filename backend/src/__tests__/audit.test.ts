@@ -4,7 +4,8 @@
 import express from "express";
 import request from "supertest";
 import { auditRouter } from "../routes/audit.js";
-import { logAudit } from "../services/audit.js";
+import { logAudit, logAdminConfigChange } from "../services/audit.js";
+import { chainEntries, verifyChain } from "../services/auditChain.js";
 import { prisma } from "../services/db.js";
 
 // Mock the entire db service so we can track prisma calls
@@ -31,6 +32,10 @@ jest.mock("../config.js", () => ({
 // the scope of the audit-log pagination work. This mock reproduces the
 // documented Bearer-key contract so these tests exercise the route itself.
 jest.mock("../middleware/auth.js", () => ({
+  // The audit router also mounts an auth-protected stream route; the mock must
+  // provide every export the router imports or `router.post` receives
+  // `undefined` and throws at import time.
+  authMiddleware: (_req: any, _res: any, next: any) => next(),
   requireAdmin: (req: any, res: any, next: any) => {
     const authHeader = req.headers.authorization;
     if (!authHeader || !authHeader.startsWith("Bearer ")) {
@@ -73,12 +78,15 @@ describe("Audit Service", () => {
     await new Promise((resolve) => setTimeout(resolve, 10));
 
     expect(mockCreate).toHaveBeenCalledWith({
-      data: {
+      data: expect.objectContaining({
         action: "test_action",
         actorAddress: "GABC123",
         ipAddress: "127.0.0.1",
-        metadata: { key: "value" },
-      },
+        // Issue #861: the entry now carries tamper-evident chain fields and an
+        // explicit createdAt, so the original content is matched loosely.
+        metadata: expect.objectContaining({ key: "value" }),
+        createdAt: expect.any(Date),
+      }),
     });
     expect(consoleSpy).toHaveBeenCalledWith("Audit log persistence failed:", expect.any(Error));
 
@@ -192,5 +200,49 @@ describe("GET /api/audit-logs", () => {
       orderBy: [{ createdAt: "desc" }, { id: "desc" }],
       take: 21,
     });
+  });
+
+  it("includes admin configuration changes in the hash chain and detects tampering", async () => {
+    (prisma.auditLog.create as jest.Mock).mockResolvedValue({ id: "cfg-1" });
+    await logAdminConfigChange({
+      configKey: "feeCapBps",
+      previousValue: 250,
+      newValue: 300,
+      actorAddress: "GADMIN",
+    });
+
+    expect(prisma.auditLog.create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({
+          action: "admin.config.updated",
+          actorAddress: "GADMIN",
+        }),
+      })
+    );
+
+    const chained = chainEntries([
+      {
+        id: "1",
+        action: "loan.disbursed",
+        actorAddress: "G1",
+        metadata: { amount: 1000 },
+        createdAt: "2026-12-17T00:00:00.000Z",
+      },
+      {
+        id: "2",
+        action: "admin.config.updated",
+        actorAddress: "GADMIN",
+        metadata: { configKey: "feeCapBps", previousValue: 250, newValue: 300 },
+        createdAt: "2026-12-17T00:01:00.000Z",
+      },
+    ]);
+    expect(verifyChain(chained).ok).toBe(true);
+
+    const tampered = [...chained];
+    tampered[1] = {
+      ...tampered[1],
+      metadata: { ...tampered[1].metadata, newValue: 999 },
+    };
+    expect(verifyChain(tampered).ok).toBe(false);
   });
 });

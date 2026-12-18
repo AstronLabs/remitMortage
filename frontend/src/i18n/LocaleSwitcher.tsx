@@ -2,44 +2,58 @@
 // Copyright (c) 2026 RemitMortgage Protocol Contributors
 // SPDX-License-Identifier: MIT
 
-import { usePathname, useRouter } from "next/navigation";
 import { useLocale, useTranslations } from "next-intl";
-import { useTransition } from "react";
-import { locales, type Locale } from "./locales";
+import { useOptionalLocalePreference } from "@/context/LocaleContext";
+import { type Locale } from "./locales";
 
-export function LocaleSwitcher() {
+export const LOCALE_LABELS: Record<Locale, string> = {
+  en: "English",
+  es: "Español",
+  fr: "Français",
+};
+
+export interface LocaleSwitcherProps {
+  /** Optional custom aria-label override. */
+  ariaLabel?: string;
+  /** Compact variant used inside dropdown menus such as the account menu. */
+  compact?: boolean;
+}
+
+export function LocaleSwitcher({ ariaLabel, compact = false }: LocaleSwitcherProps = {}) {
   const t = useTranslations("nav");
-  const locale = useLocale() as Locale;
-  const router = useRouter();
-  const pathname = usePathname() ?? "/";
-  const [isPending, startTransition] = useTransition();
+  const intlLocale = useLocale() as Locale;
+  const preference = useOptionalLocalePreference();
+  const locale = preference?.locale ?? intlLocale;
+  const label = ariaLabel ?? t("language");
 
   const handleChange = (nextLocale: Locale) => {
-    startTransition(() => {
+    if (preference) {
+      void preference.setLocale(nextLocale);
+      return;
+    }
+    if (typeof document !== "undefined") {
+      document.documentElement.lang = nextLocale;
       document.cookie = `NEXT_LOCALE=${nextLocale};path=/;max-age=31536000;samesite=lax`;
-      const segments = pathname.split("/").filter(Boolean);
-      if (segments[0] && locales.includes(segments[0] as Locale)) {
-        segments[0] = nextLocale;
-      } else {
-        segments.unshift(nextLocale);
-      }
-      router.replace(`/${segments.join("/")}`);
-    });
+    }
   };
 
   return (
     <label className="flex items-center gap-2 text-sm text-slate-300">
-      <span className="sr-only">{t("language")}</span>
+      <span className="sr-only">{label}</span>
       <select
-        aria-label={t("language")}
+        aria-label={label}
         value={locale}
-        disabled={isPending}
+        disabled={preference?.isSyncing ?? false}
         onChange={(event) => handleChange(event.target.value as Locale)}
-        className="rounded-lg border border-slate-700 bg-slate-900/80 px-2.5 py-2 text-sm text-slate-100 focus:border-cyan-400 focus:outline-none"
+        className={
+          compact
+            ? "w-full rounded-md border border-slate-700 bg-slate-900/80 px-2 py-1.5 text-xs text-slate-100 focus:border-cyan-400 focus:outline-none"
+            : "rounded-lg border border-slate-700 bg-slate-900/80 px-2.5 py-2 text-sm text-slate-100 focus:border-cyan-400 focus:outline-none"
+        }
       >
-        <option value="en">English</option>
-        <option value="es">Español</option>
-        <option value="fr">Français</option>
+        <option value="en">{LOCALE_LABELS.en}</option>
+        <option value="es">{LOCALE_LABELS.es}</option>
+        <option value="fr">{LOCALE_LABELS.fr}</option>
       </select>
     </label>
   );

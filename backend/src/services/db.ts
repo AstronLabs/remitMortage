@@ -7,6 +7,13 @@ import { createHash } from "crypto";
 import { encrypt, decrypt } from "../utils/crypto.js";
 import { hashTaxId } from "../utils/taxIdHash.js";
 import {
+  buildPage,
+  cursorWhere,
+  encodeCursor,
+  type CursorPosition,
+  type Page,
+} from "../utils/pagination.js";
+import {
   buildDatabaseUrl,
   resolveReadReplicaSettings,
 } from "./dbPoolConfig.js";
@@ -15,13 +22,23 @@ import {
   initDbPoolMetrics,
 } from "./dbPoolMetrics.js";
 import {
+  startLeakDetector,
+  createLeakDetectorExtension,
+} from "./dbConnectionLeakDetector.js";
+import {
   createPrismaSlowQueryStore,
   createSlowQueryLoggingExtension,
   getSlowQueryThresholdMs,
 } from "./slowQueryLog.js";
 import { configuredSecretId, secrets } from "./secretsManager.js";
 
-export type VerificationStatus = "PENDING" | "ELIGIBLE" | "INELIGIBLE";
+/**
+ * Applicant verification states, mirroring the Prisma `VerificationStatus`
+ * enum. Kept as a runtime list so `prismaEnumMirrors.test.ts` can assert the
+ * two never drift; the union below is derived from it.
+ */
+export const VERIFICATION_STATUSES = ["PENDING", "ELIGIBLE", "INELIGIBLE"] as const;
+export type VerificationStatus = (typeof VERIFICATION_STATUSES)[number];
 
 // ── Connection pool configuration ────────────────────────────────────────────
 //
@@ -90,6 +107,10 @@ function createPrismaClient(url: string | undefined): any {
   // clients used in tests, and losing metrics is never a reason to take the
   // service down.
   initDbPoolMetrics();
+
+  // Start the leak-detection sweeper.  Safe to call multiple times — repeated
+  // calls from the read-replica client factory are no-ops.
+  startLeakDetector();
   if (typeof baseClient.$extends !== "function") return baseClient;
 
   let client = baseClient;
@@ -97,6 +118,15 @@ function createPrismaClient(url: string | undefined): any {
     client = client.$extends(createDbPoolMetricsExtension());
   } catch {
     // Metrics are best-effort; keep the base client if the extension fails.
+  }
+
+  // Wrap every operation with the leak detector so long-held connections are
+  // flagged before they exhaust the pool.  Applied after the saturation metrics
+  // extension so both instruments see the same operation lifecycle.
+  try {
+    client = client.$extends(createLeakDetectorExtension());
+  } catch {
+    // Leak detection is best-effort; never take the service down over it.
   }
 
   // Capture operations that outrun the configurable slow-query threshold and
@@ -121,13 +151,46 @@ function createPrismaClient(url: string | undefined): any {
   return client;
 }
 
-export const prisma = createPrismaClient(dbUrl);
+let activeDbUrl = dbUrl;
+export let prisma = createPrismaClient(dbUrl);
 export const readReplicaPrisma =
   replicaUrl && buildDatabaseUrl({ ...process.env, DATABASE_URL: replicaUrl })
     ? createPrismaClient(buildDatabaseUrl({ ...process.env, DATABASE_URL: replicaUrl }))
     : prisma;
 
 export const READ_REPLICA_LAG_THRESHOLD_SECONDS = lagThresholdSeconds;
+
+/**
+ * Refresh the primary database pool after a Secrets Manager rotation.
+ * The replacement is health-checked before the exported client is swapped;
+ * the old pool then drains for the configured grace period.
+ */
+export async function refreshDatabaseCredentials(): Promise<void> {
+  const secretId = configuredSecretId("DATABASE_SECRET_ID");
+  if (!secretId) return;
+
+  const secret = await secrets.getJson(secretId, true);
+  const rawUrl = secret.databaseUrl ?? secret.url ?? secret.value;
+  if (!rawUrl) throw new Error(`Secret ${secretId} does not contain databaseUrl`);
+
+  const nextUrl = buildDatabaseUrl({ ...process.env, DATABASE_URL: rawUrl });
+  if (!nextUrl || nextUrl === activeDbUrl) return;
+
+  const nextClient = createPrismaClient(nextUrl);
+  await nextClient.$queryRaw`SELECT 1`;
+  const previousClient = prisma;
+  prisma = nextClient;
+  activeDbUrl = nextUrl;
+
+  const drainMs = Number(process.env.DB_ROTATION_DRAIN_MS || 30_000);
+  setTimeout(
+    () => {
+      void previousClient.$disconnect().catch(() => undefined);
+    },
+    Number.isFinite(drainMs) && drainMs >= 0 ? drainMs : 30_000
+  ).unref();
+}
+
 
 export async function getReadReplicaLagSeconds(): Promise<number | null> {
   if (!replicaUrl || readReplicaPrisma === prisma) {
@@ -152,7 +215,16 @@ export async function disconnect(): Promise<void> {
 
 // ── Applicant ─────────────────────────────────────────────────────────────
 
-const ENCRYPTED_FIELDS = ["taxId", "monthlyIncome"] as const;
+const ENCRYPTED_FIELDS = [
+  "taxId",
+  "monthlyIncome",
+  "addressLine1",
+  "addressLine2",
+  "addressCity",
+  "addressState",
+  "addressPostalCode",
+  "accessibilityPreference",
+] as const;
 
 function encryptFields<T extends Record<string, any>>(data: T): T {
   const result: Record<string, any> = { ...data };
@@ -215,6 +287,15 @@ export async function saveIndexerState(key: string, lastProcessedLedger: number,
   });
 }
 
+/** Borrower wallet behind an on-chain loan id (hex), or null when unknown. */
+export async function findBorrowerAddressByLoanId(loanId: string): Promise<string | null> {
+  const loan = await prisma.loanApplication.findFirst({
+    where: { loanId, deletedAt: null },
+    select: { applicant: { select: { stellarAddress: true } } },
+  });
+  return loan?.applicant?.stellarAddress ?? null;
+}
+
 export async function getBorrower(stellarAddress: string) {
   return prisma.borrower.findFirst({
     where: { stellarAddress, deletedAt: null },
@@ -224,6 +305,30 @@ export async function getBorrower(stellarAddress: string) {
 // ── In-app notification helpers ─────────────────────────────────────
 export async function getUserInAppNotifications(address: string) {
   return prisma.inAppNotification.findMany({ where: { walletAddress: address }, orderBy: { createdAt: "desc" } });
+}
+
+export interface InAppNotificationPageOptions {
+  limit: number;
+  cursor: CursorPosition | null;
+}
+
+/** Cursor-paginated in-app notifications for one wallet (issue #993). */
+export async function getInAppNotificationsPage(
+  address: string,
+  options: InAppNotificationPageOptions
+): Promise<Page<any>> {
+  const cursorFilter = cursorWhere(options.cursor, "createdAt");
+  const rows = await prisma.inAppNotification.findMany({
+    where: { walletAddress: address, ...(cursorFilter ?? {}) },
+    orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+    take: options.limit + 1,
+  });
+
+  return buildPage(rows, options.limit, (row) => encodeCursor(row.createdAt, row.id));
+}
+
+export async function countUnreadInAppNotifications(address: string): Promise<number> {
+  return prisma.inAppNotification.count({ where: { walletAddress: address, read: false } });
 }
 
 export async function markInAppNotificationRead(id: string, address: string) {
@@ -412,6 +517,16 @@ export async function upsertApplicant(
     creditScore?: number;
     taxId?: string;
     monthlyIncome?: string;
+    addressLine1?: string;
+    addressLine2?: string | null;
+    addressCity?: string;
+    addressState?: string;
+    addressPostalCode?: string;
+    addressCountry?: string;
+    addressVerificationStatus?: string;
+    addressVerificationDetail?: string | null;
+    addressVerifiedAt?: Date | null;
+    addressProviderReference?: string | null;
   }
 ) {
   const encrypted: Record<string, any> = encryptFields(data);
@@ -437,6 +552,52 @@ export async function getApplicant(stellarAddress: string) {
   return decryptApplicant(applicant);
 }
 
+/** Mailing address + verification metadata only, decrypted. Null if the applicant has never submitted one. */
+export async function getApplicantAddress(stellarAddress: string) {
+  const applicant = await prisma.applicant.findFirst({
+    where: { stellarAddress, deletedAt: null },
+    select: {
+      addressLine1: true,
+      addressLine2: true,
+      addressCity: true,
+      addressState: true,
+      addressPostalCode: true,
+      addressCountry: true,
+      addressVerificationStatus: true,
+      addressVerificationDetail: true,
+      addressVerifiedAt: true,
+      addressProviderReference: true,
+    },
+  });
+  if (!applicant || !applicant.addressVerificationStatus) return null;
+  return decryptApplicant(applicant);
+}
+
+/**
+ * Resolves an Applicant by Stellar address or internal id, auto-creating one
+ * if the identifier looks like a Stellar G-address and no record exists yet.
+ * Shared resolution logic for preference lookups (NotificationPreference,
+ * CommunicationPreference) that should all treat "user identifier" the same
+ * way. Returns null for an unresolvable, non-address identifier rather than
+ * creating a garbage record for it.
+ */
+export async function resolveOrCreateApplicant(stellarAddressOrId: string) {
+  const applicant = await prisma.applicant.findFirst({
+    where: {
+      deletedAt: null,
+      OR: [{ stellarAddress: stellarAddressOrId }, { id: stellarAddressOrId }],
+    },
+  });
+
+  if (applicant) return applicant;
+
+  if (stellarAddressOrId.startsWith("G") && stellarAddressOrId.length === 56) {
+    return prisma.applicant.create({ data: { stellarAddress: stellarAddressOrId } });
+  }
+
+  return null;
+}
+
 // ── VerificationResult ────────────────────────────────────────────────────
 
 export async function createVerificationResult(data: {
@@ -446,8 +607,46 @@ export async function createVerificationResult(data: {
   totalVolume: number;
   spanMonths: number;
   eligible: boolean;
+  score?: number;
+  modelVersion?: string;
+  scoreBreakdown?: Record<string, number>;
+  scoreReasons?: unknown;
+  /**
+   * When present, the score and its lineage are written in the same statement,
+   * so a stored score can never exist without its lineage (issue #982).
+   */
+  lineage?: {
+    inputs: Prisma.InputJsonValue;
+    computedAt: Date;
+    expiresAt: Date;
+  };
 }) {
-  return prisma.verificationResult.create({ data });
+  const { lineage, ...verificationResult } = data;
+
+  if (!lineage) {
+    return prisma.verificationResult.create({ data: verificationResult });
+  }
+
+  if (typeof data.score !== "number" || !data.modelVersion) {
+    throw new Error("score and modelVersion are required when recording score lineage");
+  }
+
+  return prisma.verificationResult.create({
+    data: {
+      ...verificationResult,
+      scoreLineage: {
+        create: {
+          applicantId: data.applicantId,
+          inputs: lineage.inputs,
+          score: data.score,
+          modelVersion: data.modelVersion,
+          computedAt: lineage.computedAt,
+          expiresAt: lineage.expiresAt,
+        },
+      },
+    },
+    include: { scoreLineage: true },
+  });
 }
 
 // ── LoanApplication ────────────────────────────────────────────────────────
@@ -484,6 +683,15 @@ export async function createLoanApplication(data: {
 
 // ── NotificationPreference ─────────────────────────────────────────────────
 
+/**
+ * How often a category's non-urgent alerts are delivered. Structurally
+ * identical to the generated Prisma enum of the same name, declared locally
+ * so this module doesn't require `prisma generate` to have run for a type
+ * check — the two are interchangeable at the Prisma Client boundary.
+ */
+export const NOTIFICATION_FREQUENCIES = ["IMMEDIATE", "DAILY_DIGEST", "WEEKLY_DIGEST"] as const;
+export type NotificationFrequency = (typeof NOTIFICATION_FREQUENCIES)[number];
+
 export type NotificationPreferenceData = {
   email?: string;
   phone?: string;
@@ -493,6 +701,12 @@ export type NotificationPreferenceData = {
   escrowReached?: boolean;
   paymentMissed?: boolean;
   loanMilestones?: boolean;
+  governanceAlerts?: boolean;
+  // Deliberately no `securityFrequency` — security-critical alerts are
+  // always immediate and are never controlled by a stored preference.
+  depositsFrequency?: NotificationFrequency;
+  milestonesFrequency?: NotificationFrequency;
+  governanceFrequency?: NotificationFrequency;
   webhookUrl?: string;
   timezone?: string;
   businessDays?: string;
@@ -709,7 +923,7 @@ export async function processUserDataDeletion(stellarAddress: string, reason?: s
 
     await prisma.loanApplication.updateMany({
       where: { applicantId: applicant.id },
-      data: { deletedAt: new Date() },
+      data: { deletedAt: new Date(), version: { increment: 1 } },
     });
     anonymizedFields.push("loanApplications");
 

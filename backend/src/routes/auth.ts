@@ -3,8 +3,11 @@
 
 import { Router, Request, Response } from "express";
 import { signSessionToken } from "../services/jwtKeyRing.js";
+import { loadConfig } from "../config.js";
 import { isInviteRequired, validateInviteCode, consumeInviteCode } from "../services/inviteCode.js";
 import { upsertApplicant } from "../services/db.js";
+import { screenOnboardedParty } from "../services/sanctionsScreening.js";
+import { adaptiveCaptcha } from "../middleware/adaptiveCaptcha.js";
 import logger from "../utils/logger.js";
 
 export const authRouter = Router();
@@ -41,7 +44,7 @@ export const authRouter = Router();
  *       403:
  *         description: Invite code required or invalid
  */
-authRouter.post("/register", async (req: Request, res: Response) => {
+authRouter.post("/register", adaptiveCaptcha("register"), async (req: Request, res: Response) => {
   const { walletAddress, email, inviteCode } = req.body ?? {};
 
   if (!walletAddress || typeof walletAddress !== "string") {
@@ -71,6 +74,15 @@ authRouter.post("/register", async (req: Request, res: Response) => {
     // Create or update applicant record
     const applicant = await upsertApplicant(walletAddress, {});
 
+    // Screen the new applicant against sanctions lists. A match or an outage
+    // is recorded and holds the account; it never blocks registration itself,
+    // and a failure here is logged without failing the request.
+    try {
+      await screenOnboardedParty({ partyType: "APPLICANT", address: walletAddress });
+    } catch (screeningErr) {
+      logger.error("[auth] sanctions screening at onboarding failed", { screeningErr });
+    }
+
     // Consume invite code if provided (and gating requires it)
     if (inviteCode) {
       const consumed = await consumeInviteCode(inviteCode, walletAddress);
@@ -93,16 +105,17 @@ authRouter.post("/register", async (req: Request, res: Response) => {
     // Signed with the current key of the rotation ring; the token carries that
     // key's `kid` so verification can also accept the previous key during its
     // grace period.
+    const { sessionMaxLifetimeMs } = loadConfig();
     const token = signSessionToken(
       { walletAddress, email: email || null },
-      { expiresIn: "24h" }
+      { expiresIn: Math.floor(sessionMaxLifetimeMs / 1000) }
     );
 
     res.cookie("token", token, {
       httpOnly: true,
       secure: process.env.NODE_ENV === "production",
       sameSite: "strict",
-      maxAge: 24 * 60 * 60 * 1000,
+      maxAge: sessionMaxLifetimeMs,
     });
 
     return res.status(201).json({

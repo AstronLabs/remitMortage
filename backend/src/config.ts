@@ -3,6 +3,9 @@
 
 /** Environment configuration with validation. */
 
+import fs from "fs";
+import path from "path";
+
 export type StellarNetwork = "testnet" | "mainnet" | "futurenet" | "standalone";
 
 const NETWORK_PASSPHRASE_DEFAULTS: Record<StellarNetwork, string> = {
@@ -50,8 +53,25 @@ export interface Config {
   webhookSecret: string;
   /** Recipient notified when a webhook signing key auto-rotates. Rotation still runs if unset. */
   webhookRotationNotifyEmail: string;
+  /**
+   * Maximum accepted difference (ms) between a webhook's signed timestamp and
+   * the receiver's clock. Requests outside this window are rejected even with
+   * a valid signature (issue #991). Defaults to 5 minutes.
+   */
+  webhookSignatureToleranceMs: number;
   allowedOrigins: string[];
   adminApiKey: string;
+  /**
+   * Wallet addresses (lowercased) eligible to approve a four-eyes approval
+   * request (issue #841), in addition to the single ADMIN_WALLET_ADDRESS.
+   * A request's own requester is never an eligible approver for it even if
+   * their address is in this list. Two or more distinct admin identities
+   * must be configured across ADMIN_WALLET_ADDRESS + this list for any
+   * four-eyes request to ever be approvable.
+   */
+  fourEyesApproverAddresses: string[];
+  /** How long a pending four-eyes request stays approvable before it expires. */
+  fourEyesApprovalExpiryHours: number;
   redisUrl: string | null;
   redisClusterEnabled: boolean;
   redisClusterNodes: string[];
@@ -95,6 +115,11 @@ export interface Config {
   rpcHealthCheckIntervalMs: number;
   /** Per-status SLA window in hours for loan applications. */
   applicationSlaHours: Record<string, number>;
+  /**
+   * Hours an application may sit in a single review stage before the
+   * stuck-stage alert fires. Overridable per scan from the admin endpoint.
+   */
+  reviewStageStuckThresholdHours: number;
   /** Fallback recipient email for ops SLA alerts. */
   opsFallbackAlertEmail: string;
   /** Incoming Slack webhook URL for ops SLA alerts. */
@@ -105,20 +130,44 @@ export interface Config {
   complianceSlackWebhookUrl: string | null;
   /** Number of days expired session/refresh tokens are retained before being purged. */
   sessionTokenRetentionDays: number;
+  /** Max time (ms) a session stays valid without any authenticated request (idle timeout). */
+  sessionIdleTimeoutMs: number;
+  /** Hard upper bound (ms) on total session lifetime regardless of activity. */
+  sessionMaxLifetimeMs: number;
   /** Compliance-reviewed retention window for soft-deleted borrower profiles. */
   borrowerRecordRetentionDays: number;
   /** Compliance-reviewed retention window for soft-deleted loan applications. */
   loanRecordRetentionDays: number;
+  /** Days a computed score's data-lineage record is kept before it is purged. */
+  scoreLineageRetentionDays: number;
   /** Days of inactivity before a Draft loan application is flagged as stale and the applicant notified. */
   draftStaleThresholdDays: number;
   /** Days after a stale notice before an unresumed Draft is soft-deleted (expired). */
   draftStaleExpiryGraceDays: number;
+  /** Days before a KYC document's expiry that the first ("far") reminder goes out. */
+  kycExpiryReminderFarDays: number;
+  /** Days before a KYC document's expiry that the second, more urgent ("near") reminder goes out. */
+  kycExpiryReminderNearDays: number;
   /** When true, registration requires a valid unused invite code (soft-launch gating). */
   inviteCodeRequired: boolean;
   /** When true, new applications are auto-assigned to an active reviewer (issue #621). */
   assignmentQueueEnabled: boolean;
   /** Duration (ms) above which a database operation is captured as a slow query (issue #583). */
   slowQueryThresholdMs: number;
+  /**
+   * Payroll/income verification provider endpoint (issue #802). Null leaves
+   * the Null provider active — every employer is reported not covered and
+   * applicants fall back to manual document review.
+   */
+  payrollVerificationApiUrl: string | null;
+  /** Bearer token sent to the payroll verification provider. */
+  payrollVerificationApiKey: string | null;
+  sanctionsProviderUrl: string | null;
+  sanctionsProviderApiKey: string | null;
+  /** ISO 3166-1 alpha-2 country codes from which API access is blocked (issue #1029). */
+  restrictedCountries: string[];
+  /** CIDR IP ranges that bypass the country restriction for internal tooling (issue #1029). */
+  countryOverrideIpRanges: string[];
   /** Backup KYC provider endpoint. Null leaves failover disabled. */
   kycBackupProviderUrl: string | null;
   /** Bearer token sent to the backup KYC provider. */
@@ -131,6 +180,16 @@ export interface Config {
   kycFailoverCooldownMs: number;
   /** Alert again when failover is still active after this long (ms). */
   kycFailoverAlertAfterMs: number;
+  /**
+   * Postal address verification/standardization provider endpoint (issue
+   * #791). Null leaves the Null provider active — every submitted address
+   * is then saved as-is and flagged UNVERIFIED for manual review.
+   */
+  addressVerificationApiUrl: string | null;
+  /** Bearer token sent to the address verification provider. */
+  addressVerificationApiKey: string | null;
+  /** Per-call timeout (ms) for the address verification provider. */
+  addressVerificationTimeoutMs: number;
   /** HMAC key for applicant tax ID hashes used in duplicate detection. */
   taxIdHashSecret: string;
   /** Webhook delivery p95 latency (ms) above which an endpoint is flagged (issue #619). */
@@ -139,6 +198,22 @@ export interface Config {
   webhookLatencyWindowMinutes: number;
   /** Raw white-label tenant records from TENANT_BRANDING (validated in services/tenant.ts). */
   tenantBranding: unknown[];
+  /** Whether the usage analytics pipeline records events (ANALYTICS_ENABLED !== "false"). */
+  analyticsEnabled: boolean;
+  /** Consecutive fully-failed dispatch cycles before a webhook subscription is auto-paused. */
+  webhookAutoDisableFailureThreshold: number;
+  /** How long (ms) a subscription must be failing continuously before it is auto-paused. */
+  webhookAutoDisableStaleAfterMs: number;
+  /** Optional email notified when a webhook subscription is auto-paused. */
+  webhookAutoDisableNotifyEmail: string | null;
+  /** Maximum serialized size (bytes) of one outbound webhook delivery body before it is paginated (issue #1100). */
+  webhookMaxPayloadSize: number;
+  /**
+   * Recipient notified when an admin session is rejected by device binding
+   * (issue #886) — a copied cookie, a revoked device, a replayed signature.
+   * Empty disables the email; the audit entry is written either way.
+   */
+  adminAlertEmail: string;
 }
 
 /** Parses APPLICATION_SLA_HOURS (a JSON map of status -> SLA hours). */
@@ -200,6 +275,31 @@ function parseAlertRecipients(raw: string | undefined): Record<string, string> {
   return {};
 }
 
+/**
+ * Reads the documented CORS origins for the current environment from
+ * config/allowed-origins.json (issue #682). This file is the single source
+ * of truth checked by scripts/detect-cors-drift.sh in CI; ALLOWED_ORIGINS
+ * still overrides it when explicitly set, e.g. for local overrides.
+ */
+function loadDocumentedAllowedOrigins(env: string): string[] {
+  try {
+    const resolvedPath = fs.existsSync(path.resolve(process.cwd(), "config/allowed-origins.json"))
+      ? path.resolve(process.cwd(), "config/allowed-origins.json")
+      : path.resolve(process.cwd(), "backend/config/allowed-origins.json");
+
+    if (fs.existsSync(resolvedPath)) {
+      const parsed = JSON.parse(fs.readFileSync(resolvedPath, "utf8"));
+      const origins = parsed?.[env];
+      if (Array.isArray(origins) && origins.every((o) => typeof o === "string")) {
+        return origins;
+      }
+    }
+  } catch {
+    // malformed or missing file falls back to the hardcoded development default
+  }
+  return ["http://localhost:3000", "http://localhost:4000"];
+}
+
 export function loadConfig(): Config {
   return {
     port: parseInt(process.env.PORT || "4000", 10),
@@ -238,10 +338,19 @@ export function loadConfig(): Config {
     alertDefaultRecipient: process.env.ALERT_DEFAULT_RECIPIENT || "",
     webhookSecret: process.env.WEBHOOK_SECRET || "default_signing_secret_key",
     webhookRotationNotifyEmail: process.env.WEBHOOK_ROTATION_NOTIFY_EMAIL || "",
+    webhookSignatureToleranceMs: parseInt(
+      process.env.WEBHOOK_SIGNATURE_TOLERANCE_MS || String(5 * 60 * 1_000),
+      10
+    ),
     allowedOrigins: process.env.ALLOWED_ORIGINS
       ? process.env.ALLOWED_ORIGINS.split(",").map((origin) => origin.trim())
-      : ["http://localhost:3000", "http://localhost:4000"],
+      : loadDocumentedAllowedOrigins(process.env.NODE_ENV || "development"),
     adminApiKey: process.env.ADMIN_API_KEY || "default_admin_api_key",
+    fourEyesApproverAddresses: String(process.env.FOUR_EYES_APPROVER_ADDRESSES || "")
+      .split(",")
+      .map((s) => s.trim().toLowerCase())
+      .filter(Boolean),
+    fourEyesApprovalExpiryHours: parseInt(process.env.FOUR_EYES_APPROVAL_EXPIRY_HOURS || "24", 10),
     redisUrl: process.env.REDIS_URL || null,
     redisClusterEnabled: process.env.REDIS_CLUSTER_ENABLED === "true",
     redisClusterNodes: process.env.REDIS_CLUSTER_NODES
@@ -266,6 +375,10 @@ export function loadConfig(): Config {
       10
     ),
     applicationSlaHours: parseApplicationSlaHours(process.env.APPLICATION_SLA_HOURS),
+    reviewStageStuckThresholdHours: parseInt(
+      process.env.REVIEW_STAGE_STUCK_THRESHOLD_HOURS || "72",
+      10
+    ),
     opsFallbackAlertEmail:
       process.env.OPS_FALLBACK_ALERT_EMAIL ||
       process.env.ALERT_DEFAULT_RECIPIENT ||
@@ -281,12 +394,24 @@ export function loadConfig(): Config {
         "7",
       10
     ),
+    sessionIdleTimeoutMs: parseInt(
+      process.env.SESSION_IDLE_TIMEOUT_MS || "1800000",
+      10
+    ),
+    sessionMaxLifetimeMs: parseInt(
+      process.env.SESSION_MAX_LIFETIME_MS || "86400000",
+      10
+    ),
     borrowerRecordRetentionDays: parseInt(
       process.env.BORROWER_RECORD_RETENTION_DAYS || "2555",
       10
     ),
     loanRecordRetentionDays: parseInt(
       process.env.LOAN_RECORD_RETENTION_DAYS || "2555",
+      10
+    ),
+    scoreLineageRetentionDays: parseInt(
+      process.env.SCORE_LINEAGE_RETENTION_DAYS || "365",
       10
     ),
     draftStaleThresholdDays: parseInt(
@@ -297,19 +422,68 @@ export function loadConfig(): Config {
       process.env.DRAFT_STALE_EXPIRY_GRACE_DAYS || "7",
       10
     ),
+    kycExpiryReminderFarDays: parseInt(
+      process.env.KYC_EXPIRY_REMINDER_FAR_DAYS || "30",
+      10
+    ),
+    kycExpiryReminderNearDays: parseInt(
+      process.env.KYC_EXPIRY_REMINDER_NEAR_DAYS || "7",
+      10
+    ),
     inviteCodeRequired: process.env.INVITE_CODE_REQUIRED === "true",
     // Default on: the assignment queue is additive and best-effort.
     assignmentQueueEnabled: process.env.ASSIGNMENT_QUEUE_ENABLED !== "false",
     slowQueryThresholdMs: parseInt(process.env.SLOW_QUERY_THRESHOLD_MS || "200", 10),
+    payrollVerificationApiUrl: process.env.PAYROLL_VERIFICATION_API_URL || null,
+    payrollVerificationApiKey: process.env.PAYROLL_VERIFICATION_API_KEY || null,
+    sanctionsProviderUrl: process.env.SANCTIONS_PROVIDER_URL || null,
+    sanctionsProviderApiKey: process.env.SANCTIONS_PROVIDER_API_KEY || null,
+    restrictedCountries: String(process.env.RESTRICTED_COUNTRIES || "")
+      .split(",")
+      .map((c) => c.trim().toUpperCase())
+      .filter(Boolean),
+    countryOverrideIpRanges: String(process.env.COUNTRY_OVERRIDE_IP_RANGES || "")
+      .split(",")
+      .map((r) => r.trim())
+      .filter(Boolean),
     kycBackupProviderUrl: process.env.KYC_BACKUP_PROVIDER_URL || null,
     kycBackupProviderApiKey: process.env.KYC_BACKUP_PROVIDER_API_KEY || null,
     kycFailoverThreshold: parseInt(process.env.KYC_FAILOVER_THRESHOLD || "3", 10),
     kycProviderTimeoutMs: parseInt(process.env.KYC_PROVIDER_TIMEOUT_MS || "10000", 10),
     kycFailoverCooldownMs: parseInt(process.env.KYC_FAILOVER_COOLDOWN_MS || "60000", 10),
     kycFailoverAlertAfterMs: parseInt(process.env.KYC_FAILOVER_ALERT_AFTER_MS || "900000", 10),
+    addressVerificationApiUrl: process.env.ADDRESS_VERIFICATION_API_URL || null,
+    addressVerificationApiKey: process.env.ADDRESS_VERIFICATION_API_KEY || null,
+    addressVerificationTimeoutMs: parseInt(process.env.ADDRESS_VERIFICATION_TIMEOUT_MS || "10000", 10),
     taxIdHashSecret: process.env.TAX_ID_HASH_SECRET || "default_tax_id_hash_secret",
     webhookLatencySlaMs: parseInt(process.env.WEBHOOK_LATENCY_SLA_MS || "5000", 10),
     webhookLatencyWindowMinutes: parseInt(process.env.WEBHOOK_LATENCY_WINDOW_MINUTES || "60", 10),
     tenantBranding: parseTenantBranding(process.env.TENANT_BRANDING),
+    complianceAlertEmail:
+      process.env.COMPLIANCE_ALERT_EMAIL ||
+      process.env.OPS_FALLBACK_ALERT_EMAIL ||
+      process.env.ALERT_DEFAULT_RECIPIENT ||
+      "compliance@remitmortgage.com",
+    complianceSlackWebhookUrl:
+      process.env.COMPLIANCE_SLACK_WEBHOOK_URL ||
+      process.env.OPS_SLACK_WEBHOOK_URL ||
+      process.env.SLACK_WEBHOOK_URL ||
+      null,
+    analyticsEnabled: process.env.ANALYTICS_ENABLED !== "false",
+    webhookAutoDisableFailureThreshold: parseInt(
+      process.env.WEBHOOK_AUTO_DISABLE_FAILURE_THRESHOLD || "20",
+      10
+    ),
+    webhookAutoDisableStaleAfterMs: parseInt(
+      process.env.WEBHOOK_AUTO_DISABLE_STALE_AFTER_MS || "259200000",
+      10
+    ),
+    webhookAutoDisableNotifyEmail: process.env.WEBHOOK_AUTO_DISABLE_NOTIFY_EMAIL || null,
+    webhookMaxPayloadSize: parseInt(process.env.WEBHOOK_MAX_PAYLOAD_SIZE || "65536", 10),
+    adminAlertEmail:
+      process.env.ADMIN_ALERT_EMAIL ||
+      process.env.OPS_FALLBACK_ALERT_EMAIL ||
+      process.env.ALERT_DEFAULT_RECIPIENT ||
+      "",
   };
 }

@@ -12,6 +12,15 @@ enum NotificationStatus {
   Failed
 }
 
+// How often a category's non-urgent alerts are delivered. Security-critical
+// alerts never use this — they are always sent immediately in code, and
+// there is deliberately no securityFrequency column to persist otherwise.
+enum NotificationFrequency {
+  IMMEDIATE
+  DAILY_DIGEST
+  WEEKLY_DIGEST
+}
+
 enum LoanStatus {
   Draft
   Pending
@@ -20,6 +29,9 @@ enum LoanStatus {
   Disbursing
   Repaying
   Completed
+  // Applicant withdrew a Pending application (issue #1107). Kept for history;
+  // excluded from the active review queue like any other non-Pending status.
+  Withdrawn
 }
 
 /// Authorization state of an attached co-signer/guarantor.
@@ -51,6 +63,22 @@ model Notification {
   @@index([status])
   // Index for retry-at queries: WHERE status = 'Pending' AND nextRetryAt <= now()
   @@index([status, nextRetryAt])
+}
+
+/// Holds a digest-eligible notification (issue #1098) until `dueAt`, when
+/// `processDueDigests` combines every entry for the same recipient/channel
+/// into one summary instead of sending each individually.
+model DigestEntry {
+  id        String   @id @default(uuid())
+  recipient String
+  channel   String // "EMAIL" | "SMS" | "PUSH"
+  subject   String
+  content   String
+  dueAt     DateTime
+  createdAt DateTime @default(now())
+
+  @@index([dueAt])
+  @@index([recipient, channel])
 }
 
 model InAppNotification {
@@ -161,7 +189,47 @@ model WorkspaceInvitation {
   @@index([status])
 }
 
+/// Admin override of the reapplication cooldown (issue #1200). Lets the
+/// wallet reapply before the cooldown from any application that ended
+/// before `grantedAt` would otherwise allow.
+model ReapplicationCooldownOverride {
+  stellarAddress String   @id
+  grantedBy      String
+  reason         String
+  grantedAt      DateTime @default(now())
+}
+
+/// A long-running export requested by an admin (issue #1199). Status is one
+/// of QUEUED, RUNNING, COMPLETE or FAILED. Only the requesting admin can read
+/// a job's status.
+model AdminExportJob {
+  id            String    @id @default(uuid())
+  requestedBy   String
+  kind          String
+  status        String    @default("QUEUED")
+  processedRows Int?
+  totalRows     Int?
+  error         String?
+  createdAt     DateTime  @default(now())
+  startedAt     DateTime?
+  completedAt   DateTime?
+
+  @@index([requestedBy, createdAt])
+}
+
+model ApplicantNote {
+  id          String    @id @default(uuid())
+  applicantId String
+  applicant   Applicant @relation(fields: [applicantId], references: [id], onDelete: Cascade)
+  author      String
+  body        String
+  createdAt   DateTime  @default(now())
+
+  @@index([applicantId, createdAt])
+}
+
 model Applicant {
+  internalNotes ApplicantNote[]
   id                 String             @id @default(uuid())
   stellarAddress     String             @unique
   verificationStatus VerificationStatus @default(PENDING)
@@ -172,17 +240,67 @@ model Applicant {
   taxIdHash          String?
   monthlyIncome      String?
   displayCurrency    String             @default("USD")
+  /// Mailing address (issue #791). Encrypted at rest like taxId/monthlyIncome
+  /// (see ENCRYPTED_FIELDS in services/db.ts). Holds the postal provider's
+  /// canonical/standardized form once verified; otherwise holds exactly what
+  /// the applicant submitted, pending manual review — see
+  /// addressVerificationStatus.
+  addressLine1              String?
+  addressLine2              String?
+  addressCity               String?
+  addressState              String?
+  addressPostalCode         String?
+  addressCountry            String?
+  /// "STANDARDIZED" | "NEEDS_REVIEW" | "UNVERIFIED" — null means no address
+  /// has ever been submitted. NEEDS_REVIEW = provider reached a verdict and
+  /// could not confirm deliverability; UNVERIFIED = provider was
+  /// unreachable/erroring. Neither silently accepts nor rejects the address.
+  addressVerificationStatus String?
+  addressVerificationDetail String?
+  addressVerifiedAt         DateTime?
+  addressProviderReference  String?
+  /// Optional accommodation the applicant asked staff to respect (issue
+  /// #1202), e.g. extra time or always speaking to a person. Encrypted at
+  /// rest. Shown to staff only and never read by scoring or underwriting.
+  accessibilityPreference   String?
   createdAt          DateTime           @default(now())
   updatedAt          DateTime           @updatedAt
   verificationResults VerificationResult[]
+  scoreLineages       ScoreLineage[]
   loanApplications    LoanApplication[]
   borrowerCredentials BorrowerCredential[]
   kycDocuments        KycDocument[]
+  employmentVerifications EmploymentVerification[]
   notificationPreference NotificationPreference?
+  communicationPreferences CommunicationPreference[]
   deletedAt          DateTime?
 
   @@index([deletedAt])
   @@index([taxIdHash])
+  @@index([addressVerificationStatus])
+}
+
+// Employment/income verification attempts (issue #802), automated via a
+// payroll provider or falling back to manual document review. Only the
+// result and the confirmed income figure are stored — never a payroll
+// credential or pay history. verifiedMonthlyIncome is encrypted at rest
+// (services/employmentVerificationStore.ts), matching Applicant.monthlyIncome.
+model EmploymentVerification {
+  id                    String    @id @default(uuid())
+  applicantId           String
+  applicant             Applicant @relation(fields: [applicantId], references: [id])
+  method                String    // "AUTOMATED_PAYROLL" | "MANUAL_DOCUMENT"
+  status                String    // "VERIFIED" | "NOT_COVERED" | "FAILED"
+  employerName          String?
+  verifiedMonthlyIncome String?
+  providerReference     String?
+  providerName          String?
+  failureReason         String?
+  verifiedAt            DateTime?
+  createdAt             DateTime  @default(now())
+  updatedAt             DateTime  @updatedAt
+
+  @@index([applicantId, createdAt])
 }
 
 model VerificationResult {
@@ -196,10 +314,58 @@ model VerificationResult {
   eligible       Boolean
   analyzedAt     DateTime  @default(now())
 
+  /// The computed credit score (0-100), stored alongside the inputs above so
+  /// a past verification's score is reproducible without re-running
+  /// `calculateCreditScore` against possibly-changed scoring weights.
+  score          Int?
+  /// The scoring model version active when this score was computed
+  /// (`ScoringModelConfig.activeVersion`, e.g. "v1.0.0").
+  modelVersion   String?
+  /// Per-factor point breakdown (consistency/frequency/duration/volume),
+  /// mirroring `CreditScoreResult.breakdown`.
+  scoreBreakdown Json?
+  /// The stable reason codes + plain-language text behind the score
+  /// (`CreditScoreResult.reasons`), so an adverse-decision notice or the
+  /// reviewer view can show *why* without recomputing anything.
+  scoreReasons   Json?
+
+  /// The immutable lineage record for this score (issue #982). Present for
+  /// every score produced by the verification flow, and purged independently
+  /// once its retention window expires.
+  scoreLineage   ScoreLineage?
+
   // Index backing getApplicant() which orders verificationResults by analyzedAt desc
   @@index([applicantId, analyzedAt])
   // Supports eligibility-filtered queries and analytics scans
   @@index([eligible])
+}
+
+// Data lineage for a computed credit score (issue #982). Stores the exact
+// inputs, model version and timestamp that produced a stored score, so a
+// dispute can be resolved by recomputing from the same inputs instead of
+// trusting a value whose model weights may since have changed. Retained only
+// for a configurable window (`SCORE_LINEAGE_RETENTION_DAYS`) and then deleted
+// by the scheduled cleanup job without touching the score itself.
+model ScoreLineage {
+  id                   String             @id @default(uuid())
+  verificationResultId String             @unique
+  verificationResult   VerificationResult @relation(fields: [verificationResultId], references: [id], onDelete: Cascade)
+  applicantId          String
+  applicant            Applicant          @relation(fields: [applicantId], references: [id], onDelete: Cascade)
+  /// The full `RemittanceAnalysis` snapshot passed to `calculateCreditScore`.
+  inputs               Json
+  /// The score that was stored on the verification result at computation time.
+  score                Int
+  /// The scoring model version active when the score was computed.
+  modelVersion         String
+  /// When the score was computed (lineage timestamp).
+  computedAt           DateTime           @default(now())
+  /// When this lineage record becomes eligible for deletion.
+  expiresAt            DateTime
+  createdAt            DateTime           @default(now())
+
+  @@index([expiresAt])
+  @@index([applicantId, computedAt])
 }
 
 // ---------------------------------------------------------------------------
@@ -250,7 +416,59 @@ model KycOcrResult {
   @@index([applicantAddress])
 }
 
+// Metadata forgery analysis of an uploaded ID document (issue #813). One row
+// per document. `flagged` means it needs manual review — never an automatic
+// rejection, since legitimate scans can also lack rich metadata. `signals`
+// holds every signal the analysis produced (code, severity, description,
+// evidence) so a reviewer knows exactly what to look at. Deliberately never
+// returned to the uploader, so a forger cannot iterate against the checks.
+model KycDocumentForensics {
+  id               String    @id @default(uuid())
+  documentId       String    @unique
+  applicantAddress String
+  format           String
+  flagged          Boolean
+  signals          Json
+  analyzedAt       DateTime  @default(now())
+  /// Set when a reviewer resolves a flagged document.
+  reviewedAt       DateTime?
+  reviewedBy       String?
+  /// "CLEARED" | "CONFIRMED_TAMPERED"
+  reviewOutcome    String?
+  reviewNote       String?
+
+  @@index([flagged, reviewedAt])
+  @@index([applicantAddress])
+}
+
+/// Service-level timer for a single review-stage interval.
+///
+/// A row is opened (leftAt = null) the moment an application enters a review
+/// stage and closed when it moves on. The closed intervals feed the per-stage
+/// duration summary; the open one is what the stuck-application alert watches.
+/// `alertSentAt` marks that the stuck alert fired for this interval, so each
+/// stuck interval alerts exactly once even across overlapping scans.
+model LoanReviewStageTimer {
+  id            String        @id @default(uuid())
+  applicationId String
+  application   LoanApplication @relation(fields: [applicationId], references: [id], onDelete: Cascade)
+  stage         LoanStatus
+  enteredAt     DateTime      @default(now())
+  leftAt        DateTime?
+  alertSentAt   DateTime?
+  createdAt     DateTime      @default(now())
+
+  // Backs "the open/closed intervals of one application, in order".
+  @@index([applicationId, enteredAt])
+  // Backs the summary scan: filter by stage then range on enteredAt.
+  @@index([stage, enteredAt])
+  // Backs the stuck-application scan for intervals that are still open.
+  @@index([leftAt])
+}
+
 model LoanApplication {
+  acquisitionChannel String?
+  references         LoanReference[]
   id                 String           @id @default(uuid())
   applicantId        String
   applicant          Applicant        @relation(fields: [applicantId], references: [id])
@@ -258,8 +476,20 @@ model LoanApplication {
   loanId             String?
   principal          Float // DB CHECK: principal > 0 (enforced via migration LoanApplication_principal_check)
   interestRateBps    Int      @default(800) // DB CHECK: 200 <= interestRateBps <= 1800 (LoanApplication_interestRateBps_check) — protocol floor/cap 2%/18%
+  // Rate sheet version this application was priced from (issue #746). Null for
+  // applications created before rate sheets were versioned.
+  rateSheetVersionId String?
+  rateSheetVersion   InterestRateSheetVersion? @relation(fields: [rateSheetVersionId], references: [id])
   status             LoanStatus @default(Pending)
   createdAt          DateTime   @default(now())
+
+  // Optimistic concurrency token (issue #846). Incremented on every update
+  // written through the loan update API (services/loanStore.ts). A client
+  // sends back the version it read as `expectedVersion`; when a concurrent
+  // writer has bumped it in the meantime the update is rejected with a 409
+  // carrying the current record instead of silently overwriting the other
+  // reviewer's decision.
+  version            Int        @default(1)
 
   // Repayment tracking
   dueDate            DateTime?
@@ -287,6 +517,11 @@ model LoanApplication {
 
   // Human-readable rejection reason (manual or auto-rejection).
   reason                 String?
+
+  // Applicant withdrawal (issue #1107): when it happened and the optional
+  // free-text reason the applicant gave.
+  withdrawnAt            DateTime?
+  withdrawalReason       String?
   autoRejectedAt         DateTime?
   autoRejectionLogs      LoanAutoRejectionLog[]
 
@@ -299,6 +534,8 @@ model LoanApplication {
   servicer               String?
   servicerContact        String?
   servicingTransfers     LoanServicingTransfer[]
+  offeringWatches        OfferingWatch[]
+  reviewStageTimers      LoanReviewStageTimer[]
 
   // Index backing getApplicationsByBorrower(): filter by applicant then sort by createdAt
   @@index([applicantId, createdAt])
@@ -313,6 +550,70 @@ model LoanApplication {
   @@index([status, lastActivityAt])
   // Index backing reviewer workload queries (applications assigned to a reviewer)
   @@index([assignedReviewerId])
+  // Index backing "which loans were priced from rate sheet version N" audits
+  @@index([rateSheetVersionId])
+}
+
+/// Append-only history of interest rate sheets (issue #746). A rate change is
+/// always a new row with the next `version`; rows are never updated or deleted
+/// (enforced by a database trigger), so the sheet in effect at any past instant
+/// can be reconstructed exactly.
+model InterestRateSheetVersion {
+  id            String   @id @default(uuid())
+  /// Monotonic version number, 1-based. Unique so concurrent publishes cannot
+  /// both claim the same version.
+  version       Int      @unique
+  /// When this version starts pricing new offers.
+  effectiveAt   DateTime
+  /// The full rate sheet: { baseRateBps, creditScoreTiers? }.
+  rates         Json
+  /// Field-level diff against the previous version: [{ path, before, after }].
+  changedValues Json
+  /// Wallet address of the admin who published it, or "admin-api-key".
+  changedBy     String
+  changeReason  String?
+  createdAt     DateTime @default(now())
+  loanApplications LoanApplication[]
+
+  @@index([effectiveAt])
+}
+
+// Investor watchlist for upcoming offerings (issue #799). A loan is an
+// "upcoming offering" while it is still Pending (in underwriting) and
+// "opens for investment" on approval; `notifiedAt` records that the watching
+// investor has already been told, so the open-transition notification is
+// sent at most once per watch.
+model OfferingWatch {
+  id                String          @id @default(uuid())
+  investorAddress   String
+  loanApplicationId String
+  loanApplication   LoanApplication @relation(fields: [loanApplicationId], references: [id], onDelete: Cascade)
+  createdAt         DateTime        @default(now())
+  notifiedAt        DateTime?
+
+  @@unique([investorAddress, loanApplicationId])
+  @@index([loanApplicationId, notifiedAt])
+  @@index([investorAddress])
+}
+
+/// Accredited-investor re-verification tracking (issue #725). One row per
+/// investor wallet, created when accreditation is first captured. The next
+/// deadline is derived from `lastVerifiedAt` plus the configured interval, so
+/// changing the interval never requires rewriting rows. The two reminder
+/// timestamps make the sweep idempotent and are cleared on every successful
+/// re-verification.
+model InvestorAccreditation {
+  id                 String    @id @default(uuid())
+  investorAddress    String    @unique
+  lastVerifiedAt     DateTime
+  /// Set when the "deadline approaching" reminder has been sent.
+  reminderSentAt     DateTime?
+  /// Set when the follow-up for a missed deadline has been sent.
+  missedReminderSentAt DateTime?
+  createdAt          DateTime  @default(now())
+  updatedAt          DateTime  @updatedAt
+
+  @@index([lastVerifiedAt])
 }
 
 enum ServicingTransferStatus {
@@ -337,6 +638,11 @@ model LoanServicingTransfer {
   notifiedAt          DateTime?
   completedAt         DateTime?
   createdAt           DateTime                @default(now())
+
+  /// Snapshot of LoanApplication.missedPayments at the moment this transfer
+  /// was initiated (issue #1099) — the dividing line a servicer scorecard
+  /// uses to separate pre- and post-transfer delinquency on this loan.
+  missedPaymentsAtTransfer Int?
 
   @@index([loanApplicationId, createdAt])
   // Backs the job that applies due transfers: WHERE status = 'SCHEDULED' AND effectiveDate <= now()
@@ -395,6 +701,33 @@ model LoanComment {
   @@index([authorAddress])
 }
 
+// In-app support chat (issue #781). One conversation per applicant wallet —
+// the counterparty is always the single admin/support identity gated by
+// `requireAdmin` (see middleware/auth.ts), matching this codebase's
+// single-admin model rather than a multi-agent support team.
+model SupportConversation {
+  id            String   @id @default(uuid())
+  walletAddress String   @unique
+  status        String   @default("OPEN")
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+  messages      SupportChatMessage[]
+
+  @@index([status])
+}
+
+model SupportChatMessage {
+  id             String              @id @default(uuid())
+  conversationId String
+  conversation   SupportConversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  senderRole     String              // "USER" | "AGENT"
+  senderAddress  String?
+  content        String
+  createdAt      DateTime            @default(now())
+
+  @@index([conversationId, createdAt])
+}
+
 model AuditLog {
   id           String   @default(uuid())
   action       String
@@ -432,6 +765,21 @@ model Borrower {
   suspiciousActivityAlerts SuspiciousActivityAlert[]
 
   @@index([deletedAt])
+}
+
+model InvestorPosition {
+  id            String   @id @default(uuid())
+  walletAddress String   @unique
+  deposited     String   @default("0")
+  claimedYield  String   @default("0")
+  startLedger   Int      @default(0)
+  tranche       String
+  accruedYield  String   @default("0")
+  absorbedLoss  String   @default("0")
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  @@index([tranche])
 }
 
 model EscrowDeposit {
@@ -491,6 +839,24 @@ enum SuspiciousActivityStatus {
   CONFIRMED
 }
 
+/// Coarse-only login location history, used for geo-IP anomaly detection
+/// (impossible travel, first-login-from-new-country). Deliberately omits the
+/// IP address, city, or any field finer-grained than country + rounded
+/// lat/lon — only enough precision to compute travel distance, never a
+/// precise location.
+model LoginLocationHistory {
+  id            String   @id @default(uuid())
+  walletAddress String
+  country       String
+  /// Rounded to ~1 decimal degree (~11km) at write time — coarse by
+  /// construction, not just by convention.
+  latitude      Float
+  longitude     Float
+  loginAt       DateTime @default(now())
+
+  @@index([walletAddress, loginAt])
+}
+
 model LoanDisbursement {
   id          String   @id @default(uuid())
   borrower    Borrower @relation(fields: [borrowerId], references: [id])
@@ -517,6 +883,44 @@ model LoanRepayment {
 
   @@index([borrowerId])
   @@index([ledger])
+}
+
+/// PII-minimized, versioned events waiting for delivery to the analytics
+/// warehouse. Producers insert in the same PostgreSQL transaction as source
+/// records; a relay can publish rows and set publishedAt after acknowledgement.
+model AnalyticsOutbox {
+  id            BigInt    @id @default(autoincrement())
+  eventKey      String    @unique
+  sourceTable   String
+  sourceId      String
+  eventType     String
+  schemaVersion Int       @default(1)
+  payload       Json
+  occurredAt    DateTime  @db.Timestamptz(6)
+  createdAt     DateTime  @default(now()) @db.Timestamptz(6)
+  publishedAt   DateTime? @db.Timestamptz(6)
+
+  @@map("AnalyticsOutbox")
+}
+
+/// Reliable business-event publishing (issue #858). Rows are written in the
+/// same transaction as the business change; a relay publishes pending rows at
+/// least once and stamps `publishedAt`. `idempotencyKey` is unique so consumers
+/// can deduplicate redeliveries.
+model OutboxEvent {
+  id             BigInt    @id @default(autoincrement())
+  idempotencyKey String    @unique
+  topic          String
+  payload        Json
+  occurredAt     DateTime  @db.Timestamptz(6)
+  createdAt      DateTime  @default(now()) @db.Timestamptz(6)
+  publishedAt    DateTime? @db.Timestamptz(6)
+  attempts       Int       @default(0)
+  lastError      String?
+
+  @@index([publishedAt, id])
+  @@index([publishedAt, createdAt])
+  @@map("OutboxEvent")
 }
 
 model EventIndexerState {
@@ -578,6 +982,34 @@ model WebhookDLQ {
   createdAt       DateTime @default(now())
 }
 
+/// A background job that exhausted its configured retries (issue #1103).
+/// Captured instead of being discarded so it can be inspected and, once the
+/// underlying issue is fixed, requeued by an admin with its original payload.
+model DeadLetterJob {
+  id            String    @id @default(uuid())
+  /// BullMQ queue the job ran on, e.g. "remitmortgage-notifications".
+  queueName     String
+  /// BullMQ job name, reused when the job is requeued.
+  jobName       String
+  /// BullMQ id of the failed job, for cross-referencing logs.
+  originalJobId String?
+  /// The job's data exactly as it was enqueued.
+  payload       Json
+  /// The error message from the final failed attempt.
+  failureReason String
+  attemptsMade  Int
+  /// "dead" until an admin requeues it, then "requeued".
+  status        String    @default("dead")
+  failedAt      DateTime  @default(now())
+  requeuedAt    DateTime?
+  requeuedBy    String?
+  /// BullMQ id of the job created by the requeue.
+  requeuedJobId String?
+
+  @@index([status, failedAt])
+  @@index([queueName, status])
+}
+
 // ---------------------------------------------------------------------------
 // Webhook subscription model
 // ---------------------------------------------------------------------------
@@ -604,6 +1036,7 @@ enum WebhookSubscriptionStatus {
 /// Each subscription carries its own HMAC secret so secrets can be rotated
 /// per subscriber without affecting any other subscription.
 model WebhookSubscription {
+  lastTestAt DateTime?
   id          String                    @id @default(uuid())
   /// Human-readable label for the subscriber (e.g. "Acme Underwriter").
   label       String
@@ -684,11 +1117,59 @@ model ApiKey {
   name      String
   scopes    String[]
   revoked   Boolean  @default(false)
+  /// Billing plan identifier. Resolves this key's request quota per billing
+  /// period via the API_KEY_QUOTA_BY_PLAN env var (see apiKeyQuota.ts).
+  /// Unrecognized/unset plans fall back to API_KEY_QUOTA_DEFAULT.
+  /// Also selects the key's per-window request rate limit tier via
+  /// API_KEY_RATE_LIMIT_BY_PLAN (see apiKeyRateLimit.ts); unrecognized plans
+  /// get the lowest tier.
+  plan      String   @default("default")
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
+  usage     ApiKeyUsage[]
+  /// Per-endpoint drill-down of `usage` (issue #1053): one row per
+  /// (apiKeyId, periodStart, endpoint), written alongside the period total.
+  endpointUsage ApiKeyEndpointUsage[]
+
   @@index([key])
   @@index([revoked])
+}
+
+enum CommunicationChannel {
+  EMAIL
+  SMS
+  PUSH
+}
+
+enum CommunicationCategory {
+  DEPOSITS
+  MILESTONES
+  GOVERNANCE
+  SECURITY
+}
+
+// Per-user, per-category, per-channel opt-in matrix — distinct from
+// NotificationPreference's coarse global email/SMS toggles and per-category
+// delivery frequency (depositsFrequency etc.). Each cell also records when
+// and why consent was granted, for compliance auditability (SMS in
+// particular requires demonstrable opt-in in many jurisdictions). See
+// services/communicationPreferences.ts for the read/write logic and the
+// per-channel opt-in-by-default vs. opt-out-by-default rules.
+model CommunicationPreference {
+  id               String                 @id @default(uuid())
+  applicantId      String
+  applicant        Applicant              @relation(fields: [applicantId], references: [id], onDelete: Cascade)
+  category         CommunicationCategory
+  channel          CommunicationChannel
+  enabled          Boolean                @default(false)
+  consentTimestamp DateTime?
+  consentSource    String?
+  createdAt        DateTime               @default(now())
+  updatedAt        DateTime               @updatedAt
+
+  @@unique([applicantId, category, channel])
+  @@index([applicantId])
 }
 
 model NotificationPreference {
@@ -703,7 +1184,16 @@ model NotificationPreference {
   escrowReached     Boolean  @default(true)
   paymentMissed     Boolean  @default(true)
   loanMilestones    Boolean  @default(true)
+  governanceAlerts  Boolean  @default(true)
   webhookUrl        String?
+
+  // Per-category delivery cadence (immediate / daily digest / weekly digest).
+  // Deliberately no `securityFrequency` field — security-critical alerts
+  // (e.g. new-device login) are always sent immediately in code and are
+  // never gated by a stored preference. See services/notification.ts.
+  depositsFrequency    NotificationFrequency @default(IMMEDIATE)
+  milestonesFrequency  NotificationFrequency @default(IMMEDIATE)
+  governanceFrequency  NotificationFrequency @default(IMMEDIATE)
 
   // Business hours throttling fields
   timezone          String   @default("UTC")
@@ -729,35 +1219,6 @@ model SessionToken {
 
   @@index([walletAddress])
   @@index([expiresAt])
-  @@index([createdAt])
-}
-
-model InviteCode {
-  id        String    @id @default(uuid())
-  code      String    @unique
-  email     String?
-  used      Boolean   @default(false)
-  usedBy    String?
-  usedAt    DateTime?
-  createdAt DateTime  @default(now())
-  expiresAt DateTime?
-
-  @@index([code])
-  @@index([used])
-}
-
-model WaitlistEntry {
-  id            String    @id @default(uuid())
-  email         String    @unique
-  walletAddress String?
-  status        String    @default("pending")
-  inviteCode    String?
-  position      Int?
-  createdAt     DateTime  @default(now())
-  updatedAt     DateTime  @updatedAt
-
-  @@index([email])
-  @@index([status])
   @@index([createdAt])
 }
 
@@ -787,56 +1248,187 @@ model Reviewer {
   @@index([status, lastAssignedAt])
 }
 
-/// One captured database operation whose duration exceeded the configurable
-/// slow-query threshold. Rows are rolled up by `fingerprint` into the weekly
-/// digest (issue #583).
-model SlowQueryLog {
-  id          String   @id @default(uuid())
-  /// Normalized query pattern (literals stripped) used for grouping.
-  query       String
-  /// Stable hash of the normalized pattern; groups equivalent statements.
-  fingerprint String
-  /// Prisma model the operation ran against, when applicable.
-  model       String?
-  /// Prisma operation name (e.g. findMany, create), when applicable.
-  operation   String?
-  /// Wall-clock duration of the operation in milliseconds.
-  durationMs  Int
-  occurredAt  DateTime @default(now())
+/// Per-key, per-billing-period request counter. Exactly one row per
+/// (apiKeyId, periodStart) — created on that period's first metered
+/// request, incremented on every one after. Billing periods are rolling
+/// windows anchored to the key's createdAt (see
+/// apiKeyQuota.ts#resolveBillingPeriod), not calendar months.
+model ApiKeyUsage {
+  id           String   @id @default(uuid())
+  apiKeyId     String
+  apiKey       ApiKey   @relation(fields: [apiKeyId], references: [id])
+  periodStart  DateTime
+  periodEnd    DateTime
+  requestCount Int      @default(0)
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
 
-  @@index([occurredAt])
-  @@index([fingerprint])
-  @@index([fingerprint, occurredAt])
+  @@unique([apiKeyId, periodStart])
+  @@index([apiKeyId, periodStart])
 }
 
-enum EmailSuppressionReason {
-  HARD_BOUNCE
-  SOFT_BOUNCE
-  SPAM_COMPLAINT
+/// Per-key, per-billing-period, per-endpoint request counter (issue #1053).
+/// The drill-down behind ApiKeyUsage's per-period total: exactly one row per
+/// (apiKeyId, periodStart, endpoint), incremented on each metered request.
+/// Written alongside the total by apiKeyQuota.ts, so a key's per-endpoint
+/// breakdown sums back to the same period total it is metered against.
+model ApiKeyEndpointUsage {
+  id           String   @id @default(uuid())
+  apiKeyId     String
+  apiKey       ApiKey   @relation(fields: [apiKeyId], references: [id])
+  periodStart  DateTime
+  /// Stable endpoint label, e.g. "GET /api/exports/transactions".
+  endpoint     String
+  requestCount Int      @default(0)
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  @@unique([apiKeyId, periodStart, endpoint])
+  @@index([apiKeyId, periodStart])
 }
 
-/// Outbound email suppression list, fed by the email provider's bounce and
-/// complaint webhook. Every send checks this table first. Hard bounces and spam
-/// complaints suppress permanently; soft bounces suppress until
-/// `suppressedUntil` (exponential backoff) and become permanent after repeated
-/// failures.
-model EmailSuppression {
-  id               String                 @id @default(uuid())
-  /// Lower-cased, trimmed recipient address.
-  email            String                 @unique
-  reason           EmailSuppressionReason
-  /// True for hard bounces and complaints; soft bounces rely on `suppressedUntil`.
-  permanent        Boolean                @default(false)
-  /// End of the current soft-bounce backoff window.
-  suppressedUntil  DateTime?
-  softBounceCount  Int                    @default(0)
-  /// Internal flag raised on spam complaints for staff follow-up.
-  flaggedForReview Boolean                @default(false)
-  /// Provider-supplied reason text from the most recent event.
-  lastDetail       String?
-  lastEventAt      DateTime               @default(now())
-  createdAt        DateTime               @default(now())
-  updatedAt        DateTime               @updatedAt
+/// Per-country bank holidays (issue #980). Weekends are always non-business
+/// days; each row adds one holiday for one country, stored at UTC midnight.
+/// Admins edit it through /api/admin/calendar/holidays and the repayment
+/// cutoff moves due dates that land on a non-business day.
+model BankHoliday {
+  id        String   @id @default(uuid())
+  /// ISO 3166-1 alpha-2 country code, upper case.
+  country   String
+  date      DateTime
+  name      String?
+  createdBy String?
+  createdAt DateTime @default(now())
 
-  @@index([permanent])
+  @@unique([country, date])
+}
+
+/// Server-side save point for an applicant's in-progress multi-step
+/// application (issue #1110), so it can be resumed on any device. One row per
+/// wallet; `data` holds the wizard's form values and is replaced on each save.
+model ApplicationProgress {
+  acquisitionChannel String?
+  id             String   @id @default(uuid())
+  stellarAddress String   @unique
+  step           Int
+  totalSteps     Int
+  data           Json
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+}
+
+/// Sanctions screening state for one onboarded party (issue #922).
+/// `status`: PENDING (no successful screening yet, e.g. provider outage),
+/// CLEAR, HELD (a potential or confirmed match awaiting manual review) or
+/// REJECTED (a reviewer upheld the match). Kept as strings, not an enum, so a
+/// provider-driven status never needs a migration.
+model SanctionsScreening {
+  id                  String    @id @default(uuid())
+  /// APPLICANT | CONTRACTOR | INVESTOR
+  partyType           String
+  partyAddress        String
+  status              String    @default("PENDING")
+  /// "potential" | "confirmed" while HELD; null otherwise.
+  matchLevel          String?
+  /// Stable digest of the matched list entries, used to recognise a match a
+  /// reviewer has already cleared.
+  matchFingerprint    String?
+  reviewedFingerprint String?
+  /// Encrypted screening name, kept so scheduled re-screens can run without
+  /// the applicant resubmitting it.
+  subjectNameEnc      String?
+  subjectCountry      String?
+  listVersion         String?
+  providerName        String?
+  providerReference   String?
+  lastScreenedAt      DateTime?
+  lastError           String?
+  reviewedBy          String?
+  reviewedAt          DateTime?
+  reviewNote          String?
+  createdAt           DateTime  @default(now())
+  updatedAt           DateTime  @updatedAt
+
+  events SanctionsScreeningEvent[]
+
+  @@unique([partyType, partyAddress])
+  @@index([status])
+  @@index([lastScreenedAt])
+}
+
+/// Append-only record of every screening result and manual review decision.
+model SanctionsScreeningEvent {
+  id           String   @id @default(uuid())
+  screeningId  String
+  partyType    String
+  partyAddress String
+  /// screened | held | provider_error | review_decision
+  kind         String
+  /// onboarding | scheduled | list_update | manual
+  trigger      String
+  /// clear | potential_match | confirmed_match, or the review decision
+  outcome      String?
+  /// Status after this event.
+  status       String
+  listVersion  String?
+  actor        String?
+  note         String?
+  detail       Json?
+  createdAt    DateTime @default(now())
+
+  screening SanctionsScreening @relation(fields: [screeningId], references: [id], onDelete: Cascade)
+
+  @@index([screeningId, createdAt])
+  @@index([partyType, partyAddress])
+}
+
+/// A borrower's formal dispute of one line item on one of their statements.
+/// status moves OPEN -> UNDER_REVIEW -> RESOLVED. outcome (UPHELD | REJECTED),
+/// adjustmentAmount and resolutionNote are set when an admin resolves it and
+/// are shown to the borrower who filed it. Kept as strings, not enums, so a
+/// new status never needs a migration.
+model StatementDispute {
+  id                String    @id @default(uuid())
+  loanApplicationId String
+  borrowerAddress   String
+  /// Statement period, YYYY-MM.
+  statementPeriod   String
+  lineItemId        String
+  lineItemLabel     String?
+  reason            String
+  status            String    @default("OPEN")
+  outcome           String?
+  adjustmentAmount  Float     @default(0)
+  resolutionNote    String?
+  reviewedBy        String?
+  reviewStartedAt   DateTime?
+  resolvedBy        String?
+  resolvedAt        DateTime?
+  createdAt         DateTime  @default(now())
+  updatedAt         DateTime  @updatedAt
+
+  @@index([loanApplicationId, statementPeriod])
+  @@index([borrowerAddress])
+  @@index([status, createdAt])
+}
+
+model LoanReference {
+  id String @id @default(uuid())
+  loanId String
+  loan LoanApplication @relation(fields: [loanId], references: [id], onDelete: Cascade)
+  encryptedContact String
+  outcome String @default("pending")
+  @@index([loanId])
+}
+
+model AdminRole {
+  name String @id
+  permissions String[]
+  assignments AdminAssignment[]
+}
+
+model AdminAssignment {
+  wallet String @id
+  roleName String
+  role AdminRole @relation(fields: [roleName], references: [name])
 }

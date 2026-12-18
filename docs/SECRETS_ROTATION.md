@@ -25,6 +25,23 @@ and `finishSecret`. The `finishSecret` step must promote the new version only
 after `testSecret` succeeds and revoke the old credential after the grace
 window.
 
+## Kubernetes External Secrets Operator
+
+Kubernetes deployments use the namespaced AWS `SecretStore` and `ExternalSecret`
+resources in `devops/k8s/external-secrets/`. External Secrets Operator refreshes
+the generated Secrets every five minutes. The backend and canary Deployments
+are annotated for Stakater Reloader, which starts a rolling restart after
+`remitmortgage-backend-secrets` changes so environment-variable consumers load
+the rotated values.
+
+The Kubernetes integration is not preconfigured with an AWS account, EKS OIDC
+provider, IAM role, region, or environment-specific secret names. Replace the
+documented placeholders only in the deployment environment. Follow
+[`devops/k8s/README.md`](../devops/k8s/README.md) to create the IAM role with
+access restricted to the required secret ARNs, install the pinned operator
+chart with namespace-scoped RBAC, and verify rotation without printing secret
+data. Never add provider credentials or secret values to manifests or logs.
+
 ## JWT session signing keys
 
 Session JWTs are signed and verified through a key ring
@@ -52,3 +69,37 @@ To rotate in a deployment, set the new value in `JWT_SECRET`, move the old value
 into `JWT_PREVIOUS_SECRETS`, and leave it there until the grace period elapses.
 Rotate `JWT_SECRET` in your secret manager first so the app picks up the new key
 before old sessions issued under the previous key fall out of grace.
+
+## Backup encryption key
+
+Database backups (`backend/src/services/databaseBackup.ts`) are encrypted with
+`BACKUP_ENCRYPTION_KEY` before upload. Two companion variables identify *which*
+key produced a given backup, since the restore drill alone (verify-restore in
+`.github/workflows/backup-verification.yml`) proves a backup can be restored
+but says nothing about whether the key encrypting it is stale:
+
+- `BACKUP_ENCRYPTION_KEY_ID` — a short label for the current key (e.g. a
+  year-month like `2026-01`).
+- `BACKUP_ENCRYPTION_KEY_ROTATED_AT` — an ISO-8601 timestamp of when that key
+  was put into service.
+
+Both are stamped as object metadata (`encryptionKeyId`, `encryptionKeyRotatedAt`)
+on every backup uploaded to S3/GCS, independent of the encrypted payload itself.
+
+The `verify-key-rotation` job in `.github/workflows/backup-verification.yml`
+runs on the same monthly schedule as the restore drill and checks the most
+recently uploaded backup's metadata via `scripts/verify-backup-key-rotation.sh`:
+
+- Fails if the key's age (`now - encryptionKeyRotatedAt`) exceeds
+  `BACKUP_KEY_ROTATION_INTERVAL_DAYS` (default 90) — a stuck rotation.
+- If the `BACKUP_ENCRYPTION_KEY_ID` GitHub Actions variable is set, also fails
+  if the backup's `encryptionKeyId` does not match it — the rotation updated
+  the secret store but the backup job is still using the old key.
+
+To rotate: generate a new `BACKUP_ENCRYPTION_KEY`, pick a new
+`BACKUP_ENCRYPTION_KEY_ID`, set `BACKUP_ENCRYPTION_KEY_ROTATED_AT` to the
+rotation time, deploy all three together, and update the
+`BACKUP_ENCRYPTION_KEY_ID` GitHub Actions variable to match so the next
+scheduled check confirms it took effect. Backups already encrypted under the
+previous key are unaffected — restoring them still requires that key, so keep
+retired keys available for at least as long as `BACKUP_RETENTION_DAYS`.

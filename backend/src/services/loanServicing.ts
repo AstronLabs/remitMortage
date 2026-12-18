@@ -119,6 +119,10 @@ export async function initiateServicingTransfer(input: InitiateServicingTransfer
       effectiveDate,
       reason,
       initiatedBy: input.initiatedBy,
+      // Snapshot for the servicer performance scorecard (issue #1099): this
+      // loan's missed-payment count at the instant of transfer is the line
+      // that splits "under the old servicer" from "under the new one."
+      missedPaymentsAtTransfer: loan.missedPayments,
     },
   });
 
@@ -218,7 +222,7 @@ export async function applyDueServicingTransfers(now: Date = new Date()): Promis
     await prisma.$transaction([
       prisma.loanApplication.update({
         where: { id: transfer.loanApplicationId },
-        data: { servicer: transfer.toServicer, servicerContact: transfer.toServicerContact },
+        data: { servicer: transfer.toServicer, servicerContact: transfer.toServicerContact, version: { increment: 1 } },
       }),
       prisma.loanServicingTransfer.update({
         where: { id: transfer.id },

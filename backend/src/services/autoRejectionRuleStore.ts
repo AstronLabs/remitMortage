@@ -10,6 +10,7 @@ import {
   type RuleEvaluationResult,
 } from "./autoRejectionRules.js";
 import type { AutoRejectionRuleType } from "@prisma/client";
+import { transitionReviewStage } from "./loanReviewStages.js";
 
 function mapRule(record: {
   id: string;
@@ -104,10 +105,29 @@ export async function applyAutoRejectionIfNeeded(
     return { autoRejected: false, evaluation };
   }
 
+  // A MIN_CREDIT_SCORE failure only has the bare score number
+  // (`evaluateRule` works off `ApplicantSnapshot`) — attach the stable
+  // reason codes behind *why* that score was low, from the applicant's most
+  // recent stored VerificationResult, so the rejection notice below can
+  // explain the decision rather than just citing a number.
+  if (evaluation.failures.some((f) => f.ruleType === "MIN_CREDIT_SCORE")) {
+    const latestResult = await prisma.verificationResult.findFirst({
+      where: { applicantId },
+      orderBy: { analyzedAt: "desc" },
+    });
+    if (latestResult?.scoreReasons) {
+      for (const failure of evaluation.failures) {
+        if (failure.ruleType === "MIN_CREDIT_SCORE") {
+          failure.scoreReasons = latestResult.scoreReasons;
+        }
+      }
+    }
+  }
+
   const reason = formatAutoRejectionReason(evaluation.failures);
   const now = new Date();
 
-  await prisma.$transaction(async (tx) => {
+  await prisma.$transaction(async (tx: any) => {
     await tx.loanApplication.update({
       where: { id: applicationId },
       data: {
@@ -115,8 +135,13 @@ export async function applyAutoRejectionIfNeeded(
         reason,
         autoRejectedAt: now,
         statusUpdatedAt: now,
+        version: { increment: 1 },
       },
     });
+
+    // Time the review-stage transition (issue #1047): close the open interval
+    // and open the Rejected one, in the same transaction as the status write.
+    await transitionReviewStage(tx, applicationId, "Rejected", now);
 
     for (const failure of evaluation.failures) {
       await tx.loanAutoRejectionLog.create({
@@ -154,6 +179,7 @@ export async function applyAutoRejectionIfNeeded(
         failedRules: evaluation.failures.map((f) => ({
           ruleName: f.ruleName,
           reason: f.reason,
+          ...(f.scoreReasons ? { scoreReasons: f.scoreReasons } : {}),
         })),
       })
     );

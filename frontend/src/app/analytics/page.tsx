@@ -4,7 +4,7 @@
 /* eslint-disable react-hooks/set-state-in-effect */
 "use client";
 
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import dynamic from "next/dynamic";
 import {
   AreaChart,
@@ -18,12 +18,15 @@ import {
   Pie,
   Cell,
 } from "recharts";
+import { useDataSaver } from "@/context/DataSaverContext";
+import { useReducedMotion } from "../../hooks/useReducedMotion";
+import DataFreshness from "../../components/dashboard/DataFreshness";
+import { DEFAULT_STALE_AFTER_MS } from "../../lib/dataFreshness";
 
 const Navbar = dynamic(() => import("../../components/Navbar"), { ssr: false });
-const RateBenchmarkWidget = dynamic(
-  () => import("../../components/RateBenchmarkWidget"),
-  { ssr: false }
-);
+const RateBenchmarkWidget = dynamic(() => import("../../components/RateBenchmarkWidget"), {
+  ssr: false,
+});
 
 // ── Animated Counter Component ──────────────────────────────────────────
 function AnimatedCounter({
@@ -36,8 +39,10 @@ function AnimatedCounter({
   suffix?: string;
 }) {
   const [count, setCount] = useState(0);
+  const reducedMotion = useReducedMotion();
 
   useEffect(() => {
+    if (reducedMotion) { setCount(value); return; }
     let start = 0;
     const end = value;
     if (start === end) {
@@ -61,7 +66,7 @@ function AnimatedCounter({
     }, stepTime);
 
     return () => clearInterval(timer);
-  }, [value]);
+  }, [reducedMotion, value]);
 
   return (
     <span>
@@ -85,6 +90,7 @@ interface OverviewData {
     address: string;
     timestamp: string;
   }>;
+  lastUpdated: string;
 }
 
 interface LoanPerformanceData {
@@ -101,26 +107,89 @@ interface VolumeData {
 }
 
 export default function AnalyticsPage() {
+  const { dataSaver } = useDataSaver();
+  const chartDirection = useChartDirection();
   const [overview, setOverview] = useState<OverviewData | null>(null);
   const [loanPerformance, setLoanPerformance] = useState<LoanPerformanceData[]>([]);
   const [volumeData, setVolumeData] = useState<VolumeData[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [mounted, setMounted] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
+  const [refreshError, setRefreshError] = useState<string | null>(null);
+  const [refreshKey, setRefreshKey] = useState(0);
+  const volumeChartRef = useRef<HTMLDivElement>(null);
+  const performanceChartRef = useRef<HTMLDivElement>(null);
+
+  // CSV exports mirror exactly what each chart draws, so the file always
+  // matches the on-screen data.
+  const volumeExportData = useMemo<ChartExportData>(
+    () => ({
+      columns: ["Month", "Deposits (USDC)", "Repayments (USDC)", "Disbursements (USDC)"],
+      rows: volumeData.map((d) => [d.month, d.deposits, d.repayments, d.disbursements]),
+    }),
+    [volumeData]
+  );
+  const volumeLegend = useMemo<ChartSeries[]>(
+    () => [
+      { label: "Deposits", color: "#6366f1" },
+      { label: "Disbursed", color: "#06b6d4" },
+      { label: "Repayments", color: "#10b981" },
+    ],
+    []
+  );
+  const performanceExportData = useMemo<ChartExportData>(
+    () => ({
+      columns: ["Loan status", "Share of pool (%)"],
+      rows: loanPerformance.map((d) => [d.name, d.value]),
+    }),
+    [loanPerformance]
+  );
+  const performanceLegend = useMemo<ChartSeries[]>(
+    () => loanPerformance.map((d) => ({ label: `${d.name} (${d.value}%)`, color: d.color })),
+    [loanPerformance]
+  );
+
+  const volumeSummary = useMemo(
+    () =>
+      [
+        summarizeTrend(
+          "Deposits",
+          volumeData.map((d) => ({ label: d.month, value: d.deposits })),
+          (v) => `$${v.toLocaleString("en-US")}`
+        ),
+        summarizeTrend(
+          "Repayments",
+          volumeData.map((d) => ({ label: d.month, value: d.repayments })),
+          (v) => `$${v.toLocaleString("en-US")}`
+        ),
+      ].join(" "),
+    [volumeData]
+  );
+  const performanceSummary = useMemo(
+    () =>
+      summarizeShares(
+        "Loan performance",
+        loanPerformance.map((d) => ({ label: d.name, value: d.value }))
+      ),
+    [loanPerformance]
+  );
 
   useEffect(() => {
     setMounted(true);
 
     async function fetchData() {
       try {
+        setRefreshing(true);
         setLoading(true);
         setError(null);
+        setRefreshError(null);
 
         // Call GET /api/analytics/overview, /api/loans, and /api/volume?months=12 concurrently
         const [overviewRes, loansRes, volumeRes] = await Promise.all([
-          fetch("/api/analytics/overview"),
-          fetch("/api/loans"),
-          fetch("/api/volume?months=12"),
+          fetch(`/api/analytics/overview${dataSaver ? "?compact=1" : ""}`, { headers: dataSaver ? { "Save-Data": "on" } : undefined }),
+          fetch(`/api/loans${dataSaver ? "?limit=10" : ""}`, { headers: dataSaver ? { "Save-Data": "on" } : undefined }),
+          fetch(`/api/volume?months=${dataSaver ? 3 : 12}`, { headers: dataSaver ? { "Save-Data": "on" } : undefined }),
         ]);
 
         if (!overviewRes.ok || !loansRes.ok || !volumeRes.ok) {
@@ -138,14 +207,17 @@ export default function AnalyticsPage() {
         setVolumeData(volumeData);
       } catch (err) {
         console.error("Error loading analytics data:", err);
-        setError(err instanceof Error ? err.message : "Failed to load protocol analytics.");
+        const message = err instanceof Error ? err.message : "Failed to load protocol analytics.";
+        setError(message);
+        setRefreshError(message);
       } finally {
         setLoading(false);
+        setRefreshing(false);
       }
     }
 
     fetchData();
-  }, []);
+  }, [dataSaver, refreshKey]);
 
   return (
     <div>
@@ -183,6 +255,7 @@ export default function AnalyticsPage() {
 
         {!loading && !error && overview && (
           <>
+            <DataFreshness timestamp={overview.lastUpdated} staleAfterMs={DEFAULT_STALE_AFTER_MS} onRefresh={() => setRefreshKey((key) => key + 1)} refreshing={refreshing} refreshError={refreshError} />
             {/* Overview Stats Grid */}
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-6 mb-10">
               {/* TVL */}
@@ -288,7 +361,12 @@ export default function AnalyticsPage() {
             </div>
 
             {/* Charts Grid */}
-            <div className="grid grid-cols-1 lg:grid-cols-3 gap-8 mb-10">
+            {dataSaver ? (
+              <div className="glass-card p-6 mb-10" role="status">
+                <h3 className="text-lg font-bold text-[var(--text-primary)]">Charts paused in data-saver mode</h3>
+                <p className="mt-2 text-sm text-[var(--text-secondary)]">The summarized metrics above remain available. Turn data saver off to load interactive charts.</p>
+              </div>
+            ) : <div className="grid grid-cols-1 lg:grid-cols-3 gap-8 mb-10">
               {/* Volume Area Chart */}
               <div className="glass-card p-6 lg:col-span-2 flex flex-col justify-between">
                 <div className="mb-4">
@@ -304,7 +382,7 @@ export default function AnalyticsPage() {
                     <ResponsiveContainer width="100%" height="100%">
                       <AreaChart
                         data={volumeData}
-                        margin={{ top: 10, right: 10, left: -20, bottom: 0 }}
+                        margin={chartDirection.margin({ top: 10, right: 10, left: -20, bottom: 0 })}
                       >
                         <defs>
                           <linearGradient id="colorDeposits" x1="0" y1="0" x2="0" y2="1">
@@ -321,8 +399,14 @@ export default function AnalyticsPage() {
                           </linearGradient>
                         </defs>
                         <CartesianGrid strokeDasharray="3 3" stroke="rgba(255, 255, 255, 0.05)" />
-                        <XAxis dataKey="month" stroke="#64748b" style={{ fontSize: "11px" }} />
+                        <XAxis
+                          dataKey="month"
+                          reversed={chartDirection.reversed}
+                          stroke="#64748b"
+                          style={{ fontSize: "11px" }}
+                        />
                         <YAxis
+                          orientation={chartDirection.yAxisOrientation}
                           stroke="#64748b"
                           style={{ fontSize: "11px" }}
                           tickFormatter={(tick) => `$${tick.toLocaleString()}`}
@@ -344,6 +428,7 @@ export default function AnalyticsPage() {
                           fillOpacity={1}
                           fill="url(#colorDeposits)"
                           strokeWidth={2}
+                          strokeDasharray="6 3"
                         />
                         <Area
                           type="monotone"
@@ -353,6 +438,7 @@ export default function AnalyticsPage() {
                           fillOpacity={1}
                           fill="url(#colorDisbursements)"
                           strokeWidth={2}
+                          strokeDasharray="2 3"
                         />
                         <Area
                           type="monotone"
@@ -362,6 +448,7 @@ export default function AnalyticsPage() {
                           fillOpacity={1}
                           fill="url(#colorRepayments)"
                           strokeWidth={2}
+                          strokeDasharray="10 3 2 3"
                         />
                       </AreaChart>
                     </ResponsiveContainer>
@@ -371,63 +458,173 @@ export default function AnalyticsPage() {
                     </div>
                   )}
                 </div>
+                <AccessibleChart
+                  chartTitle="Volume Trends (USDC)"
+                  summary={volumeSummary}
+                  data={volumeExportData}
+                  filterDescription="Monthly volumes for the last 12 months."
+                >
+                  <div ref={volumeChartRef} className="h-[300px] w-full">
+                    {mounted && volumeData.length > 0 ? (
+                      <ResponsiveContainer width="100%" height="100%">
+                        <AreaChart
+                          data={volumeData}
+                          margin={chartDirection.margin({ top: 10, right: 10, left: -20, bottom: 0 })}
+                        >
+                          <defs>
+                            <linearGradient id="colorDeposits" x1="0" y1="0" x2="0" y2="1">
+                              <stop offset="5%" stopColor="#6366f1" stopOpacity={0.4} />
+                              <stop offset="95%" stopColor="#6366f1" stopOpacity={0.0} />
+                            </linearGradient>
+                            <linearGradient id="colorDisbursements" x1="0" y1="0" x2="0" y2="1">
+                              <stop offset="5%" stopColor="#06b6d4" stopOpacity={0.4} />
+                              <stop offset="95%" stopColor="#06b6d4" stopOpacity={0.0} />
+                            </linearGradient>
+                            <linearGradient id="colorRepayments" x1="0" y1="0" x2="0" y2="1">
+                              <stop offset="5%" stopColor="#10b981" stopOpacity={0.4} />
+                              <stop offset="95%" stopColor="#10b981" stopOpacity={0.0} />
+                            </linearGradient>
+                          </defs>
+                          <CartesianGrid strokeDasharray="3 3" stroke="rgba(255, 255, 255, 0.05)" />
+                          <XAxis
+                            dataKey="month"
+                            reversed={chartDirection.reversed}
+                            stroke="#64748b"
+                            style={{ fontSize: "11px" }}
+                          />
+                          <YAxis
+                            orientation={chartDirection.yAxisOrientation}
+                            stroke="#64748b"
+                            style={{ fontSize: "11px" }}
+                            tickFormatter={(tick) => `$${tick.toLocaleString()}`}
+                          />
+                          <Tooltip
+                            contentStyle={{
+                              backgroundColor: "#111827",
+                              borderColor: "rgba(99, 102, 241, 0.15)",
+                              borderRadius: "8px",
+                              color: "#f1f5f9",
+                            }}
+                            formatter={(value) => [`$${value.toLocaleString()}`, ""]}
+                          />
+                          <Area
+                            type="monotone"
+                            dataKey="deposits"
+                            name="Deposits"
+                            stroke="#6366f1"
+                            fillOpacity={1}
+                            fill="url(#colorDeposits)"
+                            strokeWidth={2}
+                          />
+                          <Area
+                            type="monotone"
+                            dataKey="disbursements"
+                            name="Disbursed"
+                            stroke="#06b6d4"
+                            fillOpacity={1}
+                            fill="url(#colorDisbursements)"
+                            strokeWidth={2}
+                          />
+                          <Area
+                            type="monotone"
+                            dataKey="repayments"
+                            name="Repayments"
+                            stroke="#10b981"
+                            fillOpacity={1}
+                            fill="url(#colorRepayments)"
+                            strokeWidth={2}
+                          />
+                        </AreaChart>
+                      </ResponsiveContainer>
+                    ) : (
+                      <div className="h-full flex items-center justify-center text-sm text-[var(--text-secondary)]">
+                        Loading chart...
+                      </div>
+                    )}
+                  </div>
+                </AccessibleChart>
               </div>
 
               {/* Loan Performance Pie Chart */}
               <div className="glass-card p-6 flex flex-col justify-between">
-                <div className="mb-2">
-                  <h3 className="text-lg font-bold text-[var(--text-primary)]">Loan Performance</h3>
-                  <p className="text-xs text-[var(--text-secondary)]">
-                    Distribution of active, repaid, and defaulted loans
-                  </p>
-                </div>
-                <div className="h-[240px] flex items-center justify-center relative">
-                  {mounted && loanPerformance.length > 0 ? (
-                    <ResponsiveContainer width="100%" height="100%">
-                      <PieChart>
-                        <Pie
-                          data={loanPerformance}
-                          cx="50%"
-                          cy="50%"
-                          innerRadius={65}
-                          outerRadius={85}
-                          paddingAngle={5}
-                          dataKey="value"
-                        >
-                          {loanPerformance.map((entry, index) => (
-                            <Cell key={`cell-${index}`} fill={entry.color} />
-                          ))}
-                        </Pie>
-                        <Tooltip
-                          contentStyle={{
-                            backgroundColor: "#111827",
-                            borderColor: "rgba(99, 102, 241, 0.15)",
-                            borderRadius: "8px",
-                            color: "#f1f5f9",
-                          }}
-                          formatter={(value) => [`${value}%`, ""]}
-                        />
-                      </PieChart>
-                    </ResponsiveContainer>
-                  ) : (
-                    <div className="text-sm text-[var(--text-secondary)]">Loading chart...</div>
-                  )}
-                  {/* Center Text */}
-                  <div className="absolute inset-0 flex flex-col items-center justify-center pointer-events-none">
-                    <span className="text-2xl font-black text-[var(--text-primary)]">
-                      {loanPerformance.find((d) => d.name === "Active")?.value || 0}%
-                    </span>
-                    <span className="text-[10px] uppercase tracking-wider text-[var(--text-secondary)]">
-                      Active Pool
-                    </span>
+                <div className="mb-2 flex items-start justify-between gap-4">
+                  <div>
+                    <h3 className="text-lg font-bold text-[var(--text-primary)]">
+                      Loan Performance
+                    </h3>
+                    <p className="text-xs text-[var(--text-secondary)]">
+                      Distribution of active, repaid, and defaulted loans
+                    </p>
                   </div>
+                  <ChartExportControls
+                    chartTitle="Loan Performance"
+                    fileBase="loan-performance"
+                    data={performanceExportData}
+                    legend={performanceLegend}
+                    getChartContainer={() => performanceChartRef.current}
+                    disabled={!mounted || loanPerformance.length === 0}
+                  />
                 </div>
+                <AccessibleChart
+                  chartTitle="Loan Performance"
+                  summary={performanceSummary}
+                  data={performanceExportData}
+                  filterDescription="Share of the loan pool by status."
+                  formatCell={(value, col) =>
+                    col === 1 && typeof value === "number" ? `${value}%` : String(value)
+                  }
+                >
+                  <div
+                    ref={performanceChartRef}
+                    className="h-[240px] flex items-center justify-center relative"
+                  >
+                    {mounted && loanPerformance.length > 0 ? (
+                      <ResponsiveContainer width="100%" height="100%">
+                        <PieChart>
+                          <Pie
+                            data={chartDirection.isRtl ? [...loanPerformance].reverse() : loanPerformance}
+                            cx="50%"
+                            cy="50%"
+                            innerRadius={65}
+                            outerRadius={85}
+                            paddingAngle={5}
+                            dataKey="value"
+                          >
+                            {loanPerformance.map((entry, index) => (
+                              <Cell key={`cell-${index}`} fill={entry.color} />
+                            ))}
+                          </Pie>
+                          <Tooltip
+                            contentStyle={{
+                              backgroundColor: "#111827",
+                              borderColor: "rgba(99, 102, 241, 0.15)",
+                              borderRadius: "8px",
+                              color: "#f1f5f9",
+                            }}
+                            formatter={(value) => [`${value}%`, ""]}
+                          />
+                        </PieChart>
+                      </ResponsiveContainer>
+                    ) : (
+                      <div className="text-sm text-[var(--text-secondary)]">Loading chart...</div>
+                    )}
+                    {/* Center Text */}
+                    <div className="absolute inset-0 flex flex-col items-center justify-center pointer-events-none">
+                      <span className="text-2xl font-black text-[var(--text-primary)]">
+                        {loanPerformance.find((d) => d.name === "Active")?.value || 0}%
+                      </span>
+                      <span className="text-[10px] uppercase tracking-wider text-[var(--text-secondary)]">
+                        Active Pool
+                      </span>
+                    </div>
+                  </div>
+                </AccessibleChart>
                 {/* Custom Legend */}
                 <div className="flex justify-around text-xs border-t border-[var(--border-color)] pt-4">
                   {loanPerformance.map((item, i) => (
                     <div key={i} className="flex items-center gap-1.5">
                       <span
-                        className="w-2.5 h-2.5 rounded-full"
+                        className={`chart-legend-marker w-2.5 h-2.5 rounded-full ${i === 0 ? "border-dashed" : i === 1 ? "border-dotted" : "border-double"}`}
                         style={{ backgroundColor: item.color }}
                       />
                       <span className="text-[var(--text-secondary)] font-medium">
@@ -437,7 +634,7 @@ export default function AnalyticsPage() {
                   ))}
                 </div>
               </div>
-            </div>
+            </div>}
 
             {/* Rate Benchmark Widget */}
             <div className="mb-10">
@@ -562,7 +759,7 @@ export default function AnalyticsPage() {
                                 </code>
                               </p>
                             </div>
-                            <div className="text-right text-xs whitespace-nowrap text-[var(--text-muted)] self-center">
+                            <div className="text-end text-xs whitespace-nowrap text-[var(--text-muted)] self-center">
                               <time dateTime={activity.timestamp}>
                                 {new Date(activity.timestamp).toLocaleTimeString([], {
                                   hour: "2-digit",

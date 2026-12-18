@@ -10,18 +10,38 @@ terraform {
   required_providers {
     aws = {
       source  = "hashicorp/aws"
-      version = "~> 5.0"
+      version = "= 5.100.0"
     }
+  }
+}
+
+# Standard cost-allocation tags, applied to every taggable resource through
+# the provider so individual resources cannot forget them. Enforced in CI by
+# devops/policy/tags (see docs/COST_ALLOCATION_TAG_POLICY.md).
+locals {
+  required_tags = {
+    Service     = "indexer"
+    Environment = var.environment
+    Owner       = var.owner
+    CostCenter  = var.cost_center
   }
 }
 
 provider "aws" {
   region = var.primary_region
+
+  default_tags {
+    tags = local.required_tags
+  }
 }
 
 provider "aws" {
   alias  = "secondary"
   region = var.secondary_region
+
+  default_tags {
+    tags = local.required_tags
+  }
 }
 
 # ─────────────────────────────────────────────────────────────────────────

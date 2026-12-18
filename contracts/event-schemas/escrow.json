@@ -1,0 +1,353 @@
+{
+  "contract": "escrow",
+  "schemaVersion": 2,
+  "changes": [
+    {
+      "version": 1,
+      "summary": "Initial baseline"
+    },
+    {
+      "version": 2,
+      "summary": "lending-pool and escrow events carry their schema version as the last topic"
+    }
+  ],
+  "events": {
+    "attchg_a": [
+      {
+        "topicArgs": [],
+        "dataKind": "tuple",
+        "data": [
+          "threshold"
+        ],
+        "version": 1
+      }
+    ],
+    "attchg_c": [
+      {
+        "topicArgs": [],
+        "dataKind": "tuple",
+        "data": [],
+        "version": 1
+      }
+    ],
+    "attchg_p": [
+      {
+        "topicArgs": [],
+        "dataKind": "tuple",
+        "data": [
+          "threshold",
+          "execute_after"
+        ],
+        "version": 1
+      }
+    ],
+    "auto_cfg": [
+      {
+        "topicArgs": [
+          "goal_id"
+        ],
+        "dataKind": "tuple",
+        "data": [
+          "borrower",
+          "amount",
+          "interval_ledgers"
+        ],
+        "version": 1
+      }
+    ],
+    "auto_cxl": [
+      {
+        "topicArgs": [
+          "goal_id"
+        ],
+        "dataKind": "value",
+        "data": [
+          "borrower"
+        ],
+        "version": 1
+      }
+    ],
+    "auto_dep": [
+      {
+        "topicArgs": [
+          "goal_id"
+        ],
+        "dataKind": "tuple",
+        "data": [
+          "borrower",
+          "amount",
+          "deposited"
+        ],
+        "version": 1
+      }
+    ],
+    "ben_claim": [
+      {
+        "topicArgs": [
+          "goal_id"
+        ],
+        "dataKind": "tuple",
+        "data": [
+          "borrower",
+          "beneficiary",
+          "total_amount"
+        ],
+        "version": 1
+      }
+    ],
+    "ben_list": [
+      {
+        "topicArgs": [
+          "goal_id"
+        ],
+        "dataKind": "tuple",
+        "data": [
+          "borrower",
+          "list.splits.len()"
+        ],
+        "version": 1
+      },
+      {
+        "topicArgs": [
+          "goal_id"
+        ],
+        "dataKind": "tuple",
+        "data": [
+          "borrower",
+          "0u32"
+        ],
+        "version": 1
+      }
+    ],
+    "benefic": [
+      {
+        "topicArgs": [
+          "goal_id"
+        ],
+        "dataKind": "tuple",
+        "data": [
+          "borrower",
+          "beneficiary"
+        ],
+        "version": 1
+      }
+    ],
+    "deposit": [
+      {
+        "topicArgs": [
+          "goal_id"
+        ],
+        "dataKind": "tuple",
+        "data": [
+          "borrower",
+          "amount + matched",
+          "deposited"
+        ],
+        "version": 1
+      }
+    ],
+    "goal_xfer": [
+      {
+        "topicArgs": [
+          "from_goal_id",
+          "to_goal_id"
+        ],
+        "dataKind": "tuple",
+        "data": [
+          "borrower",
+          "amount",
+          "preserved_start"
+        ],
+        "version": 1
+      }
+    ],
+    "hs_appr": [
+      {
+        "topicArgs": [
+          "goal_id"
+        ],
+        "dataKind": "tuple",
+        "data": [
+          "borrower",
+          "admin",
+          "reason_hash"
+        ],
+        "version": 1
+      }
+    ],
+    "hs_pay": [
+      {
+        "topicArgs": [
+          "goal_id"
+        ],
+        "dataKind": "tuple",
+        "data": [
+          "borrower",
+          "refund",
+          "approver",
+          "reason_hash"
+        ],
+        "version": 1
+      }
+    ],
+    "hs_req": [
+      {
+        "topicArgs": [
+          "goal_id"
+        ],
+        "dataKind": "tuple",
+        "data": [
+          "borrower",
+          "reason_hash"
+        ],
+        "version": 1
+      }
+    ],
+    "pen_prop": [
+      {
+        "topicArgs": [],
+        "dataKind": "tuple",
+        "data": [
+          "tier1",
+          "tier2",
+          "tier3",
+          "tier4",
+          "execute_after"
+        ],
+        "version": 1
+      }
+    ],
+    "pen_upd": [
+      {
+        "topicArgs": [],
+        "dataKind": "tuple",
+        "data": [
+          "tier1",
+          "tier2",
+          "tier3",
+          "tier4"
+        ],
+        "version": 1
+      }
+    ],
+    "perm_mode": [
+      {
+        "topicArgs": [],
+        "dataKind": "value",
+        "data": [
+          "enabled"
+        ],
+        "version": 1
+      }
+    ],
+    "rel_conf": [
+      {
+        "topicArgs": [
+          "goal_id"
+        ],
+        "dataKind": "tuple",
+        "data": [
+          "borrower",
+          "release_time",
+          "reschedule_count"
+        ],
+        "version": 1
+      }
+    ],
+    "rel_prop": [
+      {
+        "topicArgs": [
+          "goal_id"
+        ],
+        "dataKind": "tuple",
+        "data": [
+          "borrower",
+          "release_time"
+        ],
+        "version": 1
+      }
+    ],
+    "rollover": [
+      {
+        "topicArgs": [
+          "goal_id"
+        ],
+        "dataKind": "tuple",
+        "data": [
+          "borrower",
+          "auto_rollover"
+        ],
+        "version": 1
+      },
+      {
+        "topicArgs": [
+          "goal_id"
+        ],
+        "dataKind": "tuple",
+        "data": [
+          "borrower",
+          "amount_withdrawn"
+        ],
+        "version": 1
+      }
+    ],
+    "top_up": [
+      {
+        "topicArgs": [
+          "goal_id"
+        ],
+        "dataKind": "tuple",
+        "data": [
+          "borrower",
+          "amount",
+          "deposited"
+        ],
+        "version": 1
+      }
+    ],
+    "ttl_ext": [
+      {
+        "topicArgs": [],
+        "dataKind": "value",
+        "data": [
+          "extended"
+        ],
+        "version": 1
+      }
+    ],
+    "withdraw": [
+      {
+        "topicArgs": [
+          "goal_id"
+        ],
+        "dataKind": "tuple",
+        "data": [
+          "borrower",
+          "refund",
+          "penalty"
+        ],
+        "version": 1
+      }
+    ],
+    "wl_add": [
+      {
+        "topicArgs": [],
+        "dataKind": "tuple",
+        "data": [
+          "address"
+        ],
+        "version": 1
+      }
+    ],
+    "wl_rm": [
+      {
+        "topicArgs": [],
+        "dataKind": "tuple",
+        "data": [
+          "address"
+        ],
+        "version": 1
+      }
+    ]
+  }
+}

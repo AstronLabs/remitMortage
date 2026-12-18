@@ -6,19 +6,34 @@ import { WalletProvider } from "../context/WalletContext";
 import "./globals.css";
 import { ContractRegistryProvider } from "@/context/ContractRegistryContext";
 import { ThemeProvider } from "@/context/ThemeContext";
+import { DataSaverProvider } from "@/context/DataSaverContext";
 import { AuthProvider } from "@/context/AuthContext";
 import { NotificationProvider } from "@/context/NotificationContext";
 import { NotificationLayer } from "@/components/NotificationLayer";
 import { ToastProvider } from "@/context/ToastContext";
 import { IdleSessionProvider } from "@/context/IdleSessionContext";
 import { KeyboardShortcutsProvider } from "@/context/KeyboardShortcutsContext";
+import { NarrationProvider } from "@/context/NarrationContext";
 import { ToastContainer } from "@/components/ToastContainer";
 import { HotToaster } from "@/components/HotToaster";
+import { FeatureAnnouncements } from "@/components/FeatureAnnouncements";
+import { InstallPrompt } from "@/components/InstallPrompt";
 import WalletBanner from "@/components/WalletBanner";
+import { DemoModeProvider } from "@/context/DemoModeContext";
+import DemoModeBanner from "@/components/DemoModeBanner";
+import ImpersonationBanner from "@/components/ImpersonationBanner";
 import SkipToContent from "@/components/SkipToContent";
+import { LiveRegionAnnouncer } from "@/components/LiveRegionAnnouncer";
 import Footer from "@/components/Footer";
-import { NextIntlClientProvider } from "next-intl";
+import CommandPalette from "@/components/CommandPalette";
+import DashboardBreadcrumbs from "@/components/DashboardBreadcrumbs";
 import { getLocale, getMessages } from "next-intl/server";
+import { LocalePreferenceProvider, LocaleAccountSync } from "@/context/LocaleContext";
+import { isLocale, type Locale } from "@/i18n/locales";
+import { THEME_BOOT_SCRIPT } from "./lib/theme-boot";
+import { TEXT_SIZE_BOOT_SCRIPT } from "./lib/text-size-boot";
+import { DirectionProvider } from "@/context/DirectionContext";
+import { directionForLocale } from "@/lib/direction";
 
 const BASE_URL = process.env.NEXT_PUBLIC_BASE_URL ?? "https://remitmortgage.com";
 
@@ -75,6 +90,11 @@ export const metadata: Metadata = {
     creator: "@remitmortgage",
     site: "@remitmortgage",
   },
+  appleWebApp: {
+    capable: true,
+    title: "RemitMortgage",
+    statusBarStyle: "black-translucent",
+  },
   robots: {
     index: true,
     follow: true,
@@ -95,51 +115,56 @@ export default async function RootLayout({
 }: Readonly<{
   children: React.ReactNode;
 }>) {
-  const locale = await getLocale();
+  const rawLocale = await getLocale();
+  const locale: Locale = isLocale(rawLocale) ? rawLocale : "en";
   const messages = await getMessages();
+  const direction = directionForLocale(locale);
 
   return (
-    <html lang={locale} dir={locale === "ar" ? "rtl" : "ltr"} suppressHydrationWarning>
+    <html lang={locale} dir={direction} suppressHydrationWarning>
       <head>
         {/* SRI: This inline theme script is same-origin and not a CDN load, so Subresource Integrity does not apply.
-            It is intentionally inline to avoid FOUC and is protected by CSP script-src 'self'.
+            It resolves System / Scheduled / Manual mode before first paint (see lib/theme-boot.ts) and is intentionally inline to avoid FOUC and is protected by CSP script-src 'self'.
             For any future third-party CDN <script src="https://..."> or <link rel="stylesheet" href="https://...">,
             use `import { sriProps } from "@/lib/sri"` and spread `{...sriProps(url)}` to enforce
             integrity="sha384-..." + crossorigin="anonymous". See frontend/src/lib/sri.ts and docs/SRI_AUDIT.md. */}
-        <script
-          dangerouslySetInnerHTML={{
-            __html: `
-              (function() {
-                try {
-                  var theme = localStorage.getItem("remitmortgage-theme");
-                  if (theme === "light" || theme === "dark") {
-                    document.documentElement.setAttribute("data-theme", theme);
-                  }
-                } catch (e) {}
-              })();
-            `,
-          }}
-        />
+        <script dangerouslySetInnerHTML={{ __html: THEME_BOOT_SCRIPT }} />
+        {/* Same-origin inline script (CSP script-src 'self'); applies the saved text-size
+            scale before first paint to avoid a reflow flash. See lib/text-size-boot.ts. */}
+        <script dangerouslySetInnerHTML={{ __html: TEXT_SIZE_BOOT_SCRIPT }} />
       </head>
       <body className="min-h-screen bg-[#060913] text-slate-100 font-sans antialiased flex flex-col justify-between">
         <SkipToContent />
-        <NextIntlClientProvider messages={messages} locale={locale}>
+        <LiveRegionAnnouncer />
+        <LocalePreferenceProvider initialMessages={messages} initialLocale={locale}>
+          <DirectionProvider direction={direction}>
+          <DemoModeProvider>
+          <ImpersonationBanner />
           <WalletBanner />
+          <DemoModeBanner />
           <ThemeProvider>
+          <DataSaverProvider>
             <WalletProvider>
+              <LocaleAccountSync />
               <ContractRegistryProvider>
               <AuthProvider>
               <NotificationProvider>
                 <ToastProvider>
                   <IdleSessionProvider>
                     <KeyboardShortcutsProvider>
-                      <main id="main-content" role="main" tabIndex={-1} className="flex-1 focus:outline-none">
-                        {children}
-                      </main>
-                      <Footer />
-                      <NotificationLayer />
-                      <ToastContainer />
-                      <HotToaster />
+                      <NarrationProvider>
+                        <main id="main-content" role="main" tabIndex={-1} className="flex-1 focus:outline-none">
+                          <CommandPalette />
+                          <DashboardBreadcrumbs />
+                          {children}
+                        </main>
+                        <Footer />
+                        <NotificationLayer />
+                        <ToastContainer />
+                        <HotToaster />
+                        <FeatureAnnouncements />
+                        <InstallPrompt />
+                      </NarrationProvider>
                     </KeyboardShortcutsProvider>
                   </IdleSessionProvider>
                 </ToastProvider>
@@ -147,8 +172,11 @@ export default async function RootLayout({
               </AuthProvider>
               </ContractRegistryProvider>
             </WalletProvider>
+          </DataSaverProvider>
           </ThemeProvider>
-        </NextIntlClientProvider>
+          </DemoModeProvider>
+          </DirectionProvider>
+        </LocalePreferenceProvider>
       </body>
     </html>
   );

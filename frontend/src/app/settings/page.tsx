@@ -5,7 +5,32 @@
 import dynamic from "next/dynamic";
 import { FormEvent, useEffect, useMemo, useState } from "react";
 import { getProductTourStore } from "@/hooks/useProductTourState";
+import { useDataSaver } from "@/context/DataSaverContext";
 import { useThemeStore } from "@/app/stores/useThemeStore";
+import { useTextSizeStore } from "@/app/stores/useTextSizeStore";
+import ThemeModeSettings from "@/components/ThemeModeSettings";
+import TextSizeSettings from "@/components/TextSizeSettings";
+import { isTextSize } from "@/app/lib/textSize";
+import NotificationFrequencyControl, {
+  type NotificationFrequency,
+} from "@/components/NotificationFrequencyControl";
+import TimezoneSettings from "@/components/TimezoneSettings";
+import NotificationChannelMatrix from "@/components/NotificationChannelMatrix";
+import CommunicationConsentToggles from "@/components/CommunicationConsentToggles";
+import {
+  DEFAULT_COMMUNICATION_CONSENT,
+  consentPayload,
+  resolveCommunicationConsent,
+  type CommunicationConsent,
+} from "@/lib/communicationConsent";
+import {
+  globalFlagsFromEventChannels,
+  resolveEventChannels,
+  toggleEventChannel,
+  type ChannelEventType,
+  type EventChannels,
+  type NotificationChannel,
+} from "@/lib/notificationChannels";
 
 const Navbar = dynamic(() => import("../../components/Navbar"), { ssr: false });
 // Push relies on browser-only APIs (ServiceWorker, PushManager, Notification),
@@ -14,11 +39,24 @@ const PushNotificationPanel = dynamic(
   () => import("../../components/PushNotificationPanel"),
   { ssr: false }
 );
+const DataExportPanel = dynamic(() => import("../../components/DataExportPanel"), {
+  ssr: false,
+});
+const RecoveryCodesManager = dynamic(() => import("../../components/RecoveryCodesManager"), {
+  ssr: false,
+});
 const ReferralInvitePanel = dynamic(() => import("../../components/ReferralInvitePanel"), {
   ssr: false,
 });
 
-type SettingsTab = "profile" | "wallets" | "notifications" | "referrals" | "contractor" | "appearance";
+type SettingsTab =
+  | "profile"
+  | "wallets"
+  | "notifications"
+  | "security"
+  | "referrals"
+  | "contractor"
+  | "appearance";
 
 type NotificationKey =
   | "emailAlerts"
@@ -39,6 +77,7 @@ const tabs: { id: SettingsTab; label: string }[] = [
   { id: "profile", label: "Profile" },
   { id: "wallets", label: "Wallets" },
   { id: "notifications", label: "Notifications & Alerts" },
+  { id: "security", label: "Security" },
   { id: "referrals", label: "Referrals" },
   { id: "contractor", label: "Developer/Contractor" },
   { id: "appearance", label: "Appearance" },
@@ -84,6 +123,32 @@ const notificationDetails: Record<
     category: "loan",
   },
 };
+
+// Channels are chosen per event type now (issue #1116), so only the event
+// toggles count as notification rules.
+const eventNotificationKeys = (Object.keys(notificationDetails) as NotificationKey[]).filter(
+  (key) => notificationDetails[key].category !== "channel"
+);
+
+type FrequencyCategory = "deposits" | "milestones" | "governance";
+
+const frequencyCategoryDetails: { key: FrequencyCategory; label: string; description: string }[] = [
+  {
+    key: "deposits",
+    label: "Deposits & Down-Payment Progress",
+    description: "Escrow approaching/reached alerts (section 2 above).",
+  },
+  {
+    key: "milestones",
+    label: "Construction Milestones",
+    description: "Milestone disbursement updates (section 3 above).",
+  },
+  {
+    key: "governance",
+    label: "Governance Proposals",
+    description: "New protocol governance proposals open for voting.",
+  },
+];
 
 const verifiedWallets = [
   {
@@ -141,6 +206,7 @@ async function readFreighterPublicKey() {
 }
 
 export default function SettingsPage() {
+  const { dataSaver, highContrast, setDataSaver, setHighContrast } = useDataSaver();
   const [activeTab, setActiveTab] = useState<SettingsTab>("profile");
   const [displayName, setDisplayName] = useState("Ada Remit");
   const [email, setEmail] = useState("ada@example.com");
@@ -155,6 +221,15 @@ export default function SettingsPage() {
     loanMilestones: true,
     loanApproval: true,
   });
+  const [frequencies, setFrequencies] = useState<Record<FrequencyCategory, NotificationFrequency>>({
+    deposits: "IMMEDIATE",
+    milestones: "IMMEDIATE",
+    governance: "IMMEDIATE",
+  });
+  const [eventChannels, setEventChannels] = useState<EventChannels>(() =>
+    resolveEventChannels({ emailAlerts: true, smsAlerts: false })
+  );
+  const [consent, setConsent] = useState<CommunicationConsent>(DEFAULT_COMMUNICATION_CONSENT);
   const [webhookUrl, setWebhookUrl] = useState("https://partner.example.com/remitmortgage/webhook");
   const [businessName, setBusinessName] = useState("Keystone Build Partners");
   const [registrationNumber, setRegistrationNumber] = useState("NG-RC-204918");
@@ -165,6 +240,7 @@ export default function SettingsPage() {
   const [isSaving, setIsSaving] = useState(false);
 
   const { theme, palette, toggleTheme, togglePalette } = useThemeStore();
+  const { textSize, setTextSize } = useTextSizeStore();
 
   const emailError = email && !isValidEmail(email) ? "Enter a valid linked email address." : "";
   const webhookError =
@@ -174,7 +250,7 @@ export default function SettingsPage() {
   const canSave = isValidEmail(email) && isValidWebhookUrl(webhookUrl);
 
   const enabledNotificationCount = useMemo(
-    () => Object.values(notifications).filter(Boolean).length,
+    () => eventNotificationKeys.filter((key) => notifications[key]).length,
     [notifications]
   );
 
@@ -196,15 +272,27 @@ export default function SettingsPage() {
                 ...prev,
                 ...data.settings.notifications,
               }));
+              // Seeds any event type without its own channels from the global
+              // email/SMS setting, so pre-existing preferences carry over.
+              setEventChannels(resolveEventChannels(data.settings.notifications));
+              setConsent(resolveCommunicationConsent(data.settings.notifications));
               if (data.settings.notifications.webhookUrl !== undefined) {
                 setWebhookUrl(data.settings.notifications.webhookUrl);
               }
+              setFrequencies((prev) => ({
+                deposits: data.settings.notifications.depositsFrequency ?? prev.deposits,
+                milestones: data.settings.notifications.milestonesFrequency ?? prev.milestones,
+                governance: data.settings.notifications.governanceFrequency ?? prev.governance,
+              }));
             }
             if (data.settings.contractor) {
               if (data.settings.contractor.businessName) setBusinessName(data.settings.contractor.businessName);
               if (data.settings.contractor.registrationNumber)
                 setRegistrationNumber(data.settings.contractor.registrationNumber);
               if (data.settings.contractor.serviceRegion) setServiceRegion(data.settings.contractor.serviceRegion);
+            }
+            if (isTextSize(data.settings.textSize)) {
+              setTextSize(data.settings.textSize);
             }
           }
         }
@@ -263,6 +351,7 @@ export default function SettingsPage() {
 
     try {
       const userId = stellarAddress || email;
+      const globalChannelFlags = globalFlagsFromEventChannels(eventChannels);
 
       // Save user profile & notification settings
       const response = await fetch("/api/user/settings", {
@@ -271,8 +360,18 @@ export default function SettingsPage() {
         body: JSON.stringify({
           userId,
           profile: { displayName, email, phone },
-          notifications: { ...notifications, webhookUrl },
+          notifications: {
+            ...notifications,
+            ...globalChannelFlags,
+            eventChannels,
+            ...consentPayload(consent),
+            webhookUrl,
+            depositsFrequency: frequencies.deposits,
+            milestonesFrequency: frequencies.milestones,
+            governanceFrequency: frequencies.governance,
+          },
           contractor: { businessName, registrationNumber, serviceRegion },
+          textSize,
         }),
       });
 
@@ -284,12 +383,19 @@ export default function SettingsPage() {
           address: userId,
           email,
           phone,
-          emailAlerts: notifications.emailAlerts,
-          smsAlerts: notifications.smsAlerts,
+          ...globalChannelFlags,
+          eventChannels,
+          ...consentPayload(consent),
           escrowApproaching: notifications.escrowApproaching,
           escrowReached: notifications.escrowReached,
           paymentMissed: notifications.paymentMissed,
           loanMilestones: notifications.loanMilestones,
+          // Governance alerts have no on/off toggle in this UI — only their
+          // delivery cadence is configurable, so this always stays enabled.
+          governanceAlerts: true,
+          depositsFrequency: frequencies.deposits,
+          milestonesFrequency: frequencies.milestones,
+          governanceFrequency: frequencies.governance,
           webhookUrl,
         }),
       }).catch(() => null);
@@ -306,6 +412,10 @@ export default function SettingsPage() {
     } finally {
       setIsSaving(false);
     }
+  }
+
+  function toggleChannel(type: ChannelEventType, channel: NotificationChannel) {
+    setEventChannels((current) => toggleEventChannel(current, type, channel));
   }
 
   function toggleNotification(key: NotificationKey) {
@@ -407,6 +517,14 @@ export default function SettingsPage() {
                       </button>
                     </div>
                   </div>
+                  <div className="space-y-3 rounded-xl border border-slate-800 bg-slate-950/60 p-5">
+                    <h3 className="text-sm font-semibold text-white">Accessibility & data use</h3>
+                    <label className="flex items-start justify-between gap-4 text-sm text-slate-200">
+                      <span><span className="font-semibold">Data saver</span><span className="block text-xs text-slate-400 mt-1">Honors your browser&apos;s Save-Data hint, reduces polling and chart payloads, and defers heavy visuals.</span></span>
+                      <input aria-label="Data saver" type="checkbox" checked={dataSaver} onChange={(event) => setDataSaver(event.target.checked)} className="mt-1 h-5 w-5 accent-cyan-500" />
+                    </label>
+                  </div>
+                  <DataExportPanel />
                 </section>
               )}
 
@@ -459,36 +577,14 @@ export default function SettingsPage() {
                     </p>
                   </div>
 
-                  {/* Channel Preferences */}
+                  {/* Channel Preferences — per event type (issue #1116) */}
                   <div className="space-y-3">
                     <h3 className="text-xs font-bold uppercase tracking-wider text-cyan-400">1. Delivery Channels</h3>
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                      {(["emailAlerts", "smsAlerts"] as NotificationKey[]).map((key) => {
-                        const item = notificationDetails[key];
-                        const enabled = notifications[key];
-                        return (
-                          <button
-                            key={key}
-                            type="button"
-                            onClick={() => toggleNotification(key)}
-                            aria-pressed={enabled}
-                            className={`rounded-xl border p-5 text-left transition-all ${
-                              enabled
-                                ? "border-cyan-500 bg-cyan-500/10 text-white shadow-lg shadow-cyan-500/10"
-                                : "border-slate-800 bg-slate-950/40 text-slate-400 hover:border-slate-700"
-                            }`}
-                          >
-                            <div className="flex items-center justify-between">
-                              <span className="text-sm font-bold text-white">{item.label}</span>
-                              <span className={`px-2.5 py-0.5 rounded-full text-[10px] font-bold ${enabled ? "bg-cyan-500 text-slate-950" : "bg-slate-800 text-slate-400"}`}>
-                                {enabled ? "ACTIVE" : "OFF"}
-                              </span>
-                            </div>
-                            <p className="text-xs mt-2 text-slate-400 leading-relaxed">{item.description}</p>
-                          </button>
-                        );
-                      })}
-                    </div>
+                    <p className="text-xs text-slate-400">
+                      Choose how each kind of alert reaches you — for example payment reminders by SMS and
+                      email, governance updates by email only. Pick as many channels as you like per alert.
+                    </p>
+                    <NotificationChannelMatrix value={eventChannels} onToggle={toggleChannel} />
                   </div>
 
                   {/* Escrow Maturity Milestones */}
@@ -589,10 +685,67 @@ export default function SettingsPage() {
                     {webhookStatus && <span className="text-xs text-cyan-300 block">{webhookStatus}</span>}
                   </label>
 
+                  {/* Notification Frequency */}
+                  <div className="space-y-3 pt-2 border-t border-slate-800">
+                    <h3 className="text-xs font-bold uppercase tracking-wider text-cyan-400">
+                      6. Notification Frequency
+                    </h3>
+                    <p className="text-xs text-slate-400">
+                      Choose how often you receive non-urgent alerts for each category below.
+                      Immediate sends one email per event; digests batch that category's alerts
+                      into a single email at the cadence you pick.
+                    </p>
+                    <div className="space-y-3">
+                      {frequencyCategoryDetails.map((cat) => (
+                        <NotificationFrequencyControl
+                          key={cat.key}
+                          label={cat.label}
+                          description={cat.description}
+                          value={frequencies[cat.key]}
+                          onChange={(value) =>
+                            setFrequencies((prev) => ({ ...prev, [cat.key]: value }))
+                          }
+                        />
+                      ))}
+                      <NotificationFrequencyControl
+                        label="Security Alerts"
+                        description="New-device logins and other security-sensitive events."
+                        value="IMMEDIATE"
+                        onChange={() => {}}
+                        locked
+                        lockedReason="Security alerts always send immediately and can't be delayed or batched — this keeps you from missing unauthorized account activity while waiting on a digest."
+                      />
+                    </div>
+                  </div>
+
+                  {/* Communication consent — marketing vs. transactional (issue #1293) */}
+                  <div className="space-y-3 pt-2 border-t border-slate-800">
+                    <h3 className="text-xs font-bold uppercase tracking-wider text-cyan-400">
+                      7. Communication Consent
+                    </h3>
+                    <p className="text-xs text-slate-400">
+                      Marketing and transactional messages are controlled separately. Changing one
+                      never changes the other.
+                    </p>
+                    <CommunicationConsentToggles value={consent} onChange={setConsent} />
+                  </div>
+
                   <div className="p-4 rounded-xl bg-slate-950/60 border border-slate-800 flex items-center justify-between text-xs text-slate-400">
                     <span>Active Notification Rules:</span>
-                    <span className="font-bold text-white">{enabledNotificationCount} of 7 enabled</span>
+                    <span className="font-bold text-white">{enabledNotificationCount} of {eventNotificationKeys.length} enabled</span>
                   </div>
+                </section>
+              )}
+
+              {activeTab === "security" && (
+                <section role="tabpanel" aria-label="Security settings" className="space-y-6">
+                  <div>
+                    <h2 className="text-2xl font-bold text-white">Security</h2>
+                    <p className="text-slate-400 text-sm mt-1">
+                      Manage two-factor authentication recovery so you can always get back into your account.
+                    </p>
+                  </div>
+                  <RecoveryCodesManager />
                 </section>
               )}
 
@@ -658,18 +811,26 @@ export default function SettingsPage() {
                     </p>
                   </div>
 
-                  {/* Theme: Light / Dark */}
+                  <ThemeModeSettings />
+                  <TimezoneSettings userId={stellarAddress || email || "anonymous"} />
+
+                  <TextSizeSettings />
+
+                  {/* Theme: Light / Dark / High contrast (picking one switches to Manual mode) */}
                   <div className="space-y-3">
                     <h3 className="text-xs font-bold uppercase tracking-wider text-cyan-400">Color Theme</h3>
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
                       {(["dark", "light"] as const).map((t) => (
                         <button
                           key={t}
                           type="button"
-                          aria-pressed={theme === t}
-                          onClick={() => theme !== t && toggleTheme()}
-                          className={`rounded-xl border p-5 text-left transition-all flex items-start gap-4 ${
-                            theme === t
+                          aria-pressed={theme === t && !highContrast}
+                          onClick={() => {
+                            if (theme !== t) toggleTheme();
+                            if (highContrast) setHighContrast(false);
+                          }}
+                          className={`rounded-xl border p-5 text-start transition-all flex items-start gap-4 ${
+                            theme === t && !highContrast
                               ? "border-cyan-500 bg-cyan-500/10 shadow-lg shadow-cyan-500/10"
                               : "border-slate-800 bg-slate-950/40 text-slate-400 hover:border-slate-700"
                           }`}
@@ -691,12 +852,39 @@ export default function SettingsPage() {
                             <p className="text-xs text-slate-400 mt-1">
                               {t === "dark" ? "Deep navy background with high-contrast accents." : "Light paper background for bright environments."}
                             </p>
-                            {theme === t && (
+                            {theme === t && !highContrast && (
                               <span className="inline-block mt-2 px-2 py-0.5 rounded-full text-[10px] font-bold bg-cyan-500 text-slate-950">ACTIVE</span>
                             )}
                           </div>
                         </button>
                       ))}
+
+                      <button
+                        type="button"
+                        aria-pressed={highContrast}
+                        onClick={() => setHighContrast(!highContrast)}
+                        className={`rounded-xl border p-5 text-start transition-all flex items-start gap-4 ${
+                          highContrast
+                            ? "border-cyan-500 bg-cyan-500/10 shadow-lg shadow-cyan-500/10"
+                            : "border-slate-800 bg-slate-950/40 text-slate-400 hover:border-slate-700"
+                        }`}
+                      >
+                        <span className="mt-0.5 w-9 h-9 rounded-lg flex items-center justify-center flex-shrink-0 bg-black text-white border border-white">
+                          <svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true">
+                            <circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" strokeWidth="2" />
+                            <path d="M12 3a9 9 0 0 1 0 18z" fill="currentColor" />
+                          </svg>
+                        </span>
+                        <div>
+                          <span className="text-sm font-bold text-white">High Contrast</span>
+                          <p className="text-xs text-slate-400 mt-1">
+                            Pure black surfaces and maximum-contrast text meeting WCAG AAA, layered on your theme.
+                          </p>
+                          {highContrast && (
+                            <span className="inline-block mt-2 px-2 py-0.5 rounded-full text-[10px] font-bold bg-cyan-500 text-slate-950">ACTIVE</span>
+                          )}
+                        </div>
+                      </button>
                     </div>
                   </div>
 

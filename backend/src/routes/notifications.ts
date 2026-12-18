@@ -6,18 +6,34 @@ import logger from "../utils/logger.js";
 import {
   getNotificationPreference,
   upsertNotificationPreference,
-  getUserInAppNotifications,
+  getInAppNotificationsPage,
+  countUnreadInAppNotifications,
   markInAppNotificationRead,
   markAllInAppNotificationsRead,
   createInAppNotification,
 } from "../services/db.js";
 import { dispatchMaturityAlerts } from "../services/notification.js";
+import type { NotificationFrequency } from "../services/db.js";
+import {
+  decodeCursor,
+  parsePageQuery,
+  InvalidPaginationError,
+} from "../utils/pagination.js";
 
 export const notificationsRouter = Router();
 
+const VALID_FREQUENCIES: NotificationFrequency[] = ["IMMEDIATE", "DAILY_DIGEST", "WEEKLY_DIGEST"];
+
+function isValidFrequency(value: unknown): value is NotificationFrequency {
+  return typeof value === "string" && (VALID_FREQUENCIES as string[]).includes(value);
+}
+
 /**
  * GET /api/notifications
- * Fetch historical in-app notifications for a given wallet address.
+ * Fetch cursor-paginated in-app notifications for a given wallet address.
+ *
+ * `?limit` defaults to 20 and is capped at 100; `?cursor` is the opaque
+ * `nextCursor` from the previous page (issue #993).
  */
 notificationsRouter.get("/", async (req: Request, res: Response) => {
   const address = (req.query.address || req.query.walletAddress || req.query.userId) as string;
@@ -27,15 +43,20 @@ notificationsRouter.get("/", async (req: Request, res: Response) => {
   }
 
   try {
-    const notifications = await getUserInAppNotifications(address);
-    // Support both the older `status` field and a boolean `read` flag used by tests.
-    const unreadCount = notifications.filter((n: any) => (typeof n.read === 'boolean' ? !n.read : n.status !== "Sent")).length;
+    const query = parsePageQuery(req.query as Record<string, unknown>);
+    const cursor = decodeCursor(query.cursor);
+    const page = await getInAppNotificationsPage(address, { limit: query.limit, cursor });
+    const unreadCount = await countUnreadInAppNotifications(address);
 
     return res.json({
-      notifications,
+      notifications: page.data,
       unreadCount,
+      pagination: { ...page.pagination, cursor: query.cursor },
     });
   } catch (error: any) {
+    if (error instanceof InvalidPaginationError) {
+      return res.status(400).json({ error: error.code, field: error.field, message: error.message });
+    }
     logger.error("[NotificationsRouter] Error fetching in-app notifications:", { error });
     return res.status(500).json({ error: "Failed to fetch in-app notifications." });
   }
@@ -138,11 +159,52 @@ notificationsRouter.get("/preferences", async (req: Request, res: Response) => {
  * Save notification preferences for a user in the database.
  */
 notificationsRouter.post("/preferences", async (req: Request, res: Response) => {
-  const { address, userId, email, phone, emailAlerts, smsAlerts, escrowApproaching, escrowReached, paymentMissed, loanMilestones, webhookUrl } = req.body;
+  const {
+    address,
+    userId,
+    email,
+    phone,
+    emailAlerts,
+    smsAlerts,
+    escrowApproaching,
+    escrowReached,
+    paymentMissed,
+    loanMilestones,
+    governanceAlerts,
+    depositsFrequency,
+    milestonesFrequency,
+    governanceFrequency,
+    securityFrequency,
+    webhookUrl,
+  } = req.body;
   const targetId = address || userId;
 
   if (!targetId) {
     return res.status(400).json({ error: "Address or userId is required." });
+  }
+
+  // Security alerts are never configurable — reject the request outright
+  // rather than silently ignoring the field, so a client relying on this
+  // (a bug, or a UI that doesn't yet know better) finds out immediately.
+  if (securityFrequency !== undefined) {
+    return res.status(400).json({
+      error: "security_frequency_not_configurable",
+      message: "Security alerts are always delivered immediately and cannot be changed.",
+    });
+  }
+
+  for (const [field, value] of [
+    ["depositsFrequency", depositsFrequency],
+    ["milestonesFrequency", milestonesFrequency],
+    ["governanceFrequency", governanceFrequency],
+  ] as const) {
+    if (value !== undefined && !isValidFrequency(value)) {
+      return res.status(400).json({
+        error: "invalid_frequency",
+        field,
+        message: `${field} must be one of: ${VALID_FREQUENCIES.join(", ")}`,
+      });
+    }
   }
 
   try {
@@ -155,6 +217,10 @@ notificationsRouter.post("/preferences", async (req: Request, res: Response) => 
       escrowReached: Boolean(escrowReached),
       paymentMissed: Boolean(paymentMissed),
       loanMilestones: Boolean(loanMilestones),
+      governanceAlerts: Boolean(governanceAlerts),
+      ...(isValidFrequency(depositsFrequency) ? { depositsFrequency } : {}),
+      ...(isValidFrequency(milestonesFrequency) ? { milestonesFrequency } : {}),
+      ...(isValidFrequency(governanceFrequency) ? { governanceFrequency } : {}),
       webhookUrl,
     });
 

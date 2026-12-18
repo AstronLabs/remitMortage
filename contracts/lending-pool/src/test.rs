@@ -284,7 +284,7 @@ fn test_refinance_fails_insufficient_history() {
     
     // 0 payments made, should fail
     let res = client.try_refinance_loan(&loan_id, &400u32, &24u32);
-    assert_eq!(res.err().unwrap().unwrap(), PoolError::InsufficientPaymentHistory);
+    assert_eq!(res.err().unwrap().unwrap(), PoolError::RefinanceNotEligible);
 }
 
 #[test]
@@ -551,7 +551,12 @@ fn test_restructure_resets_penalty_and_misses() {
 
     // Make a late payment that triggers missed counter
     // The required amount = monthly_amount + penalty
-    let penalty = (schedule.monthly_amount * 10 * ((far_future - (schedule.next_due_ledger + 7)) / 100 + 1) as i128) / 10_000;
+    let penalty = round_up_div(
+        schedule.monthly_amount
+            * 10
+            * ((far_future - (schedule.next_due_ledger + 7)) / 100 + 1) as i128,
+        BPS_SCALE as i128,
+    );
     let required = schedule.monthly_amount + penalty;
     client.repay(&borrower, &loan_id, &required);
 

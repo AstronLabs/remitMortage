@@ -59,4 +59,20 @@ pub enum MilestoneError {
     ArbitrationWindowElapsed = 25,
     /// The arbitration window is still open.
     ArbitrationWindowOpen = 26,
+    /// Partial release amount must be greater than zero.
+    InvalidPartialAmount = 27,
+    /// Partial release amount exceeds the milestone's remaining unreleased amount.
+    ExceedsRemainingAmount = 28,
+    /// Milestone cannot be rejected in its current status (only Proposed).
+    CannotReject = 29,
+    /// Milestone cannot be resubmitted in its current status (only Rejected).
+    CannotResubmit = 30,
+    /// Performance bonus basis points must be within 0..=10000.
+    InvalidBonusConfig = 31,
+    /// A milestone deadline must be a future ledger sequence.
+    InvalidDeadline = 32,
+    /// A milestone order must list the same milestones of one loan, once each.
+    InvalidMilestoneOrder = 33,
+    /// A milestone that has been reached cannot be moved in the order.
+    MilestoneOrderLocked = 34,
 }

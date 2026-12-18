@@ -2,7 +2,7 @@
 // Copyright (c) 2026 RemitMortgage Protocol Contributors
 // SPDX-License-Identifier: MIT
 
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import { useRouter } from "next/navigation";
 import { formatRateBps, formatStroops } from "@/lib/amortization";
 import {
@@ -20,12 +20,15 @@ import {
   useLoanComparison,
 } from "@/hooks/useLoanComparison";
 import FieldTooltip from "./ui/FieldTooltip";
+import ConfirmationDialog from "./ConfirmationDialog";
 
 export interface LoanOfferComparisonProps {
   /** Token ticker shown alongside figures. */
   symbol?: string;
   /** Where "Use this offer" navigates after pre-filling. Set null to stay put. */
   continueHref?: string | null;
+  /** Optional scenarios returned by the backend to seed the comparison. */
+  initialScenarios?: LoanScenario[];
 }
 
 /** Rows of the comparison table, in display order. */
@@ -34,6 +37,7 @@ type MetricRow = {
   label: string;
   hint?: string;
   tooltip?: string;
+  diffState?: (entry: ScenarioComparison) => "better" | "worse" | "same";
   render: (entry: ScenarioComparison, symbol: string) => React.ReactNode;
 };
 
@@ -48,6 +52,7 @@ type MetricRow = {
 export default function LoanOfferComparison({
   symbol = "USDC",
   continueHref = "/onboarding",
+  initialScenarios,
 }: LoanOfferComparisonProps) {
   const router = useRouter();
 
@@ -55,10 +60,21 @@ export default function LoanOfferComparison({
   const baselineId = useLoanComparison((s) => s.baselineId);
   const selectedId = useLoanComparison((s) => s.selectedId);
   const [appliedNote, setAppliedNote] = useState<string | null>(null);
+  const [pendingRemoval, setPendingRemoval] = useState<{ id: string; label: string } | null>(null);
 
   // Actions are read straight off the store: they are stable identities, so
   // pulling them through the hydration-guarded selector would be wasted work.
   const store = getLoanComparisonStore().getState();
+
+  useEffect(() => {
+    if (initialScenarios && initialScenarios.length > 0) {
+      getLoanComparisonStore().setState({
+        scenarios: initialScenarios.slice(0, MAX_SCENARIOS),
+        baselineId: initialScenarios[0].id,
+        selectedId: null,
+      });
+    }
+  }, [initialScenarios]);
 
   const comparisons = useMemo(
     () => compareScenarios(scenarios, baselineId ?? undefined),
@@ -98,6 +114,12 @@ export default function LoanOfferComparison({
       {
         key: "monthly",
         label: "Monthly payment",
+        diffState: (entry) =>
+          !entry.differsFromBaseline.monthlyPayment
+            ? "same"
+            : entry.monthlyDelta < 0n
+              ? "better"
+              : "worse",
         render: (entry) => (
           <span className="flex flex-col">
             <span className="font-semibold">{money(entry.monthlyPayment)}</span>
@@ -108,6 +130,12 @@ export default function LoanOfferComparison({
       {
         key: "interest",
         label: "Total interest",
+        diffState: (entry) =>
+          !entry.differsFromBaseline.totalInterest
+            ? "same"
+            : entry.totalInterestDelta < 0n
+              ? "better"
+              : "worse",
         render: (entry) => (
           <span className="flex flex-col">
             <span className="font-semibold">{money(entry.totalInterest)}</span>
@@ -123,6 +151,12 @@ export default function LoanOfferComparison({
         key: "totalCost",
         label: "Total cost",
         hint: "Down payment + all repayments",
+        diffState: (entry) =>
+          !entry.differsFromBaseline.totalCost
+            ? "same"
+            : entry.totalCostDelta < 0n
+              ? "better"
+              : "worse",
         render: (entry) => (
           <span className="flex flex-col">
             <span className="font-semibold">{money(entry.totalCost)}</span>
@@ -227,7 +261,12 @@ export default function LoanOfferComparison({
                     {scenarios.length > 1 && (
                       <button
                         type="button"
-                        onClick={() => store.removeScenario(entry.scenario.id)}
+                        onClick={() =>
+                          setPendingRemoval({
+                            id: entry.scenario.id,
+                            label: entry.scenario.label,
+                          })
+                        }
                         aria-label={`Remove ${entry.scenario.label}`}
                         className="shrink-0 text-[var(--text-muted)] hover:opacity-70"
                       >
@@ -292,50 +331,76 @@ export default function LoanOfferComparison({
             <ScenarioInputRow
               label="Interest rate"
               scenarios={comparisons}
+              isChanged={(entry) => entry.differsFromBaseline.rate}
               render={(entry) => (
-                <div className="flex items-center gap-2">
-                  <input
-                    type="range"
-                    aria-label={`Interest rate for ${entry.scenario.label}`}
-                    min={100}
-                    max={2000}
-                    step={25}
-                    value={entry.scenario.interestRateBps}
-                    onChange={(e) =>
-                      store.updateScenario(entry.scenario.id, {
-                        interestRateBps: Number(e.target.value),
-                      })
-                    }
-                    className="w-full"
-                  />
-                  <span className="w-16 shrink-0 text-right tabular-nums">
-                    {formatRateBps(entry.scenario.interestRateBps)}
-                  </span>
+                <div className="space-y-1">
+                  <div className="flex items-center gap-2">
+                    <input
+                      type="range"
+                      aria-label={`Interest rate for ${entry.scenario.label}`}
+                      min={100}
+                      max={2000}
+                      step={25}
+                      value={entry.scenario.interestRateBps}
+                      onChange={(e) =>
+                        store.updateScenario(entry.scenario.id, {
+                          interestRateBps: Number(e.target.value),
+                        })
+                      }
+                      className="w-full"
+                    />
+                    <span className="w-16 shrink-0 text-right tabular-nums">
+                      {formatRateBps(entry.scenario.interestRateBps)}
+                    </span>
+                  </div>
+                  {!entry.isBaseline && entry.rateDeltaBps !== 0 && (
+                    <span
+                      data-testid={`rate-delta-${entry.scenario.id}`}
+                      className={`block text-xs font-medium ${
+                        entry.rateDeltaBps < 0 ? "text-emerald-600" : "text-amber-600"
+                      }`}
+                    >
+                      {entry.rateDeltaBps > 0 ? "+" : "−"}
+                      {formatRateBps(Math.abs(entry.rateDeltaBps))} vs baseline
+                    </span>
+                  )}
                 </div>
               )}
             />
             <ScenarioInputRow
               label="Term"
               scenarios={comparisons}
+              isChanged={(entry) => entry.differsFromBaseline.term}
               render={(entry) => (
-                <div className="flex items-center gap-2">
-                  <input
-                    type="range"
-                    aria-label={`Term in months for ${entry.scenario.label}`}
-                    min={6}
-                    max={36}
-                    step={1}
-                    value={entry.scenario.termMonths}
-                    onChange={(e) =>
-                      store.updateScenario(entry.scenario.id, {
-                        termMonths: Number(e.target.value),
-                      })
-                    }
-                    className="w-full"
-                  />
-                  <span className="w-16 shrink-0 text-right tabular-nums">
-                    {entry.scenario.termMonths} mo
-                  </span>
+                <div className="space-y-1">
+                  <div className="flex items-center gap-2">
+                    <input
+                      type="range"
+                      aria-label={`Term in months for ${entry.scenario.label}`}
+                      min={6}
+                      max={36}
+                      step={1}
+                      value={entry.scenario.termMonths}
+                      onChange={(e) =>
+                        store.updateScenario(entry.scenario.id, {
+                          termMonths: Number(e.target.value),
+                        })
+                      }
+                      className="w-full"
+                    />
+                    <span className="w-16 shrink-0 text-right tabular-nums">
+                      {entry.scenario.termMonths} mo
+                    </span>
+                  </div>
+                  {!entry.isBaseline && entry.termDeltaMonths !== 0 && (
+                    <span
+                      data-testid={`term-delta-${entry.scenario.id}`}
+                      className="block text-xs font-medium text-cyan-500"
+                    >
+                      {entry.termDeltaMonths > 0 ? "+" : "−"}
+                      {Math.abs(entry.termDeltaMonths)} mo vs baseline
+                    </span>
+                  )}
                 </div>
               )}
             />
@@ -385,16 +450,26 @@ export default function LoanOfferComparison({
                     </span>
                   )}
                 </th>
-                {comparisons.map((entry) => (
-                  <td
-                    key={entry.scenario.id}
-                    className={`px-3 py-3 align-top tabular-nums ${
-                      entry.isBaseline ? "bg-[var(--text-muted)]/5" : ""
-                    }`}
-                  >
-                    {row.render(entry, symbol)}
-                  </td>
-                ))}
+                {comparisons.map((entry) => {
+                  const diff = row.diffState ? row.diffState(entry) : "same";
+                  const diffClass =
+                    diff === "better"
+                      ? "bg-emerald-500/10"
+                      : diff === "worse"
+                        ? "bg-amber-500/10"
+                        : entry.isBaseline
+                          ? "bg-[var(--text-muted)]/5"
+                          : "";
+                  return (
+                    <td
+                      key={entry.scenario.id}
+                      data-diff={diff === "same" ? undefined : diff}
+                      className={`px-3 py-3 align-top tabular-nums ${diffClass}`}
+                    >
+                      {row.render(entry, symbol)}
+                    </td>
+                  );
+                })}
               </tr>
             ))}
 
@@ -423,6 +498,17 @@ export default function LoanOfferComparison({
           </tbody>
         </table>
       </div>
+      <ConfirmationDialog
+        isOpen={pendingRemoval !== null}
+        title="Remove comparison scenario?"
+        description={`Remove “${pendingRemoval?.label ?? ""}” from this comparison. Other scenarios and loan data will remain unchanged.`}
+        confirmLabel="Remove scenario"
+        destructive={false}
+        onConfirm={() => {
+          if (pendingRemoval) store.removeScenario(pendingRemoval.id);
+        }}
+        onCancel={() => setPendingRemoval(null)}
+      />
     </section>
   );
 }
@@ -510,11 +596,13 @@ function ScenarioInputRow({
   label,
   hint,
   scenarios,
+  isChanged,
   render,
 }: {
   label: string;
   hint?: string;
   scenarios: ScenarioComparison[];
+  isChanged?: (entry: ScenarioComparison) => boolean;
   render: (entry: ScenarioComparison) => React.ReactNode;
 }) {
   return (
@@ -525,16 +613,24 @@ function ScenarioInputRow({
           <span className="block text-xs text-[var(--text-muted)]">{hint}</span>
         )}
       </th>
-      {scenarios.map((entry) => (
-        <td
-          key={entry.scenario.id}
-          className={`px-3 py-3 align-middle ${
-            entry.isBaseline ? "bg-[var(--text-muted)]/5" : ""
-          }`}
-        >
-          {render(entry)}
-        </td>
-      ))}
+      {scenarios.map((entry) => {
+        const changed = isChanged ? isChanged(entry) : false;
+        return (
+          <td
+            key={entry.scenario.id}
+            data-diff={changed ? "changed" : undefined}
+            className={`px-3 py-3 align-middle ${
+              changed
+                ? "bg-cyan-500/10"
+                : entry.isBaseline
+                  ? "bg-[var(--text-muted)]/5"
+                  : ""
+            }`}
+          >
+            {render(entry)}
+          </td>
+        );
+      })}
     </tr>
   );
 }

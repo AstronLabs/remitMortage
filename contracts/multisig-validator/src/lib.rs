@@ -3,13 +3,20 @@
 
 #![no_std]
 
+#[cfg(test)]
+#[path = "../../storage_key_check.rs"]
+mod storage_key_check;
+
+#[cfg(test)]
+mod test_storage_keys;
+
 mod errors;
 mod types;
 
 pub use crate::errors::ValidatorError;
 pub use crate::types::{
-    AdminMultisigConfig, DataKey, DecayConfig, MultisigConfig, Proposal, ProposalState, Signer,
-    SignerVoteRecord, SlashingConfig, TimelockConfig,
+    Action, AdminMultisigConfig, DataKey, DecayConfig, MultisigConfig, PendingThresholdChange,
+    Proposal, ProposalState, Signer, SignerVoteRecord, SlashingConfig, TimelockConfig,
 };
 
 use soroban_sdk::{contract, contractimpl, symbol_short, Address, BytesN, Env, Vec};
@@ -32,6 +39,22 @@ const DEFAULT_PROPOSAL_EXPIRY_LEDGERS: u32 = 518_400;
 /// Compact default used in tests so expiry can be crossed with small ledger advances.
 #[cfg(test)]
 const DEFAULT_PROPOSAL_EXPIRY_LEDGERS: u32 = 1_000;
+
+/// Mandatory delay between proposing and applying a change to the
+/// admin-managed threshold (issue #1076), so signers have a window to
+/// notice a weakened threshold before it takes effect. At ~5 seconds per
+/// ledger this is approximately one day in production; tests use a much
+/// smaller value so the delay can be crossed with small ledger advances.
+#[cfg(not(test))]
+const THRESHOLD_CHANGE_DELAY_LEDGERS: u32 = 17_280;
+#[cfg(test)]
+const THRESHOLD_CHANGE_DELAY_LEDGERS: u32 = 100;
+
+/// Maximum number of actions a single atomic multi-action proposal may carry.
+/// Bounds the per-execution event-emission and duplicate-check work, both of
+/// which scale linearly (and for the duplicate check, quadratically) with the
+/// action count.
+const MAX_ACTIONS_PER_PROPOSAL: u32 = 10;
 
 /// Multisig Threshold Validator
 ///
@@ -130,7 +153,11 @@ impl MultisigValidator {
         }
         let now = env.ledger().sequence();
         // last_vote_ledger == 0 means never voted — initialize to now (full weight)
-        let anchor = if last_vote_ledger == 0 { now } else { last_vote_ledger };
+        let anchor = if last_vote_ledger == 0 {
+            now
+        } else {
+            last_vote_ledger
+        };
         if now <= anchor {
             return 0;
         }
@@ -139,8 +166,8 @@ impl MultisigValidator {
             return 0;
         }
         let overdue = (elapsed - cfg.grace_ledgers) as u64;
-        let bps = overdue.saturating_mul(cfg.decay_bps_per_period as u64)
-            / cfg.period_ledgers as u64;
+        let bps =
+            overdue.saturating_mul(cfg.decay_bps_per_period as u64) / cfg.period_ledgers as u64;
         bps.min((BPS_DENOMINATOR - cfg.min_weight_bps) as u64) as u32
     }
 
@@ -172,9 +199,10 @@ impl MultisigValidator {
             return Err(ValidatorError::InvalidThreshold);
         }
 
-        env.storage()
-            .persistent()
-            .set(&DataKey::Config(account.clone()), &MultisigConfig { signers, threshold });
+        env.storage().persistent().set(
+            &DataKey::Config(account.clone()),
+            &MultisigConfig { signers, threshold },
+        );
         Self::bump_instance(&env);
         Ok(())
     }
@@ -265,9 +293,10 @@ impl MultisigValidator {
         delay_seconds: u64,
     ) -> Result<(), ValidatorError> {
         account.require_auth();
-        env.storage()
-            .persistent()
-            .set(&DataKey::TimelockConfig(account), &TimelockConfig { delay_seconds });
+        env.storage().persistent().set(
+            &DataKey::TimelockConfig(account),
+            &TimelockConfig { delay_seconds },
+        );
         Self::bump_instance(&env);
         Ok(())
     }
@@ -308,6 +337,7 @@ impl MultisigValidator {
             ready_at: 0,
             created_at: now,
             expiration_ledger: effective_expiry,
+            actions: Vec::new(&env),
         };
         env.storage()
             .persistent()
@@ -316,6 +346,63 @@ impl MultisigValidator {
         env.events().publish(
             (symbol_short!("submitted"),),
             (proposal_id, effective_expiry),
+        );
+
+        Self::bump_instance(&env);
+        Ok(())
+    }
+
+    /// Submit a new atomic multi-action proposal: an ordered list of actions
+    /// that all execute together on `execute_action`, or none do. Related
+    /// admin changes (e.g. updating a fee and a rate together) that would
+    /// otherwise need separate proposals — and could leave the system in an
+    /// inconsistent intermediate state between their individual executions —
+    /// can be bundled into one proposal instead.
+    ///
+    /// `actions` must not exceed `MAX_ACTIONS_PER_PROPOSAL`, and every
+    /// `action_id` within the list must be unique (checked again, defensively,
+    /// at execution time). Approval and the timelock apply to the bundle as a
+    /// whole via the existing `approve_action`/`execute_action` entry points —
+    /// there is no per-action approval.
+    ///
+    /// # Arguments
+    /// - `proposal_id`       — Unique 32-byte identifier for the bundle.
+    /// - `expiration_ledger` — Same semantics as `submit_action`; `0` uses the
+    ///   protocol default.
+    /// - `actions`           — Ordered list of actions, executed in this order.
+    pub fn submit_proposal(
+        env: Env,
+        proposal_id: BytesN<32>,
+        expiration_ledger: u32,
+        actions: Vec<Action>,
+    ) -> Result<(), ValidatorError> {
+        if actions.len() > MAX_ACTIONS_PER_PROPOSAL {
+            return Err(ValidatorError::TooManyActions);
+        }
+
+        let now = env.ledger().timestamp();
+        let current_seq = env.ledger().sequence();
+
+        let effective_expiry = if expiration_ledger == 0 {
+            current_seq.saturating_add(DEFAULT_PROPOSAL_EXPIRY_LEDGERS)
+        } else {
+            expiration_ledger
+        };
+
+        let proposal = Proposal {
+            state: ProposalState::Pending,
+            ready_at: 0,
+            created_at: now,
+            expiration_ledger: effective_expiry,
+            actions: actions.clone(),
+        };
+        env.storage()
+            .persistent()
+            .set(&DataKey::ActionProposal(proposal_id.clone()), &proposal);
+
+        env.events().publish(
+            (symbol_short!("mprop_sub"),),
+            (proposal_id, effective_expiry, actions.len()),
         );
 
         Self::bump_instance(&env);
@@ -389,10 +476,7 @@ impl MultisigValidator {
 
     /// Execute a timelocked proposal. Fails if not Locked, if the timelock
     /// delay has not yet elapsed, or if the proposal has expired.
-    pub fn execute_action(
-        env: Env,
-        proposal_id: BytesN<32>,
-    ) -> Result<(), ValidatorError> {
+    pub fn execute_action(env: Env, proposal_id: BytesN<32>) -> Result<(), ValidatorError> {
         let mut proposal: Proposal = env
             .storage()
             .persistent()
@@ -417,11 +501,49 @@ impl MultisigValidator {
             return Err(ValidatorError::TimelockNotElapsed);
         }
 
+        // Validate the whole action list BEFORE emitting or writing anything,
+        // so a failure anywhere in the bundle leaves no partial trace — not
+        // even a per-action event for an earlier, individually-valid entry.
+        Self::check_no_duplicate_actions(&proposal.actions)?;
+
+        // Only after every action passes validation do we start emitting —
+        // per-action events first, in proposal order, then the state flip and
+        // summary event. If this contract call were to fail partway through
+        // for any reason, Soroban's own all-or-nothing invocation semantics
+        // discard every write and event made so far, so there is still no
+        // observable partial execution even with events interleaved here.
+        for index in 0..proposal.actions.len() {
+            let action = proposal.actions.get_unchecked(index);
+            env.events().publish(
+                (symbol_short!("act_exec"), proposal_id.clone()),
+                (index, action.action_id.clone(), action.label.clone()),
+            );
+        }
+
         proposal.state = ProposalState::Executed;
         env.storage()
             .persistent()
-            .set(&DataKey::ActionProposal(proposal_id), &proposal);
+            .set(&DataKey::ActionProposal(proposal_id.clone()), &proposal);
+
+        env.events().publish(
+            (symbol_short!("mprop_exe"),),
+            (proposal_id, proposal.actions.len()),
+        );
+
         Self::bump_instance(&env);
+        Ok(())
+    }
+
+    /// Returns `DuplicateActionId` if any two actions in `actions` share the
+    /// same `action_id`. O(n^2), which is fine given `MAX_ACTIONS_PER_PROPOSAL`.
+    fn check_no_duplicate_actions(actions: &Vec<Action>) -> Result<(), ValidatorError> {
+        for i in 0..actions.len() {
+            for j in (i + 1)..actions.len() {
+                if actions.get_unchecked(i).action_id == actions.get_unchecked(j).action_id {
+                    return Err(ValidatorError::DuplicateActionId);
+                }
+            }
+        }
         Ok(())
     }
 
@@ -472,7 +594,49 @@ impl MultisigValidator {
     }
 
     fn write_admin_config(env: &Env, config: &AdminMultisigConfig) {
-        env.storage().persistent().set(&DataKey::AdminConfig, config);
+        env.storage()
+            .persistent()
+            .set(&DataKey::AdminConfig, config);
+        Self::bump_instance(env);
+    }
+
+    /// Minimum cooldown in ledgers between successive admin signer-set
+    /// changes. Absent storage means `0` (no cooldown, preserves existing
+    /// behaviour until an admin opts in).
+    fn read_rotation_cooldown(env: &Env) -> u32 {
+        env.storage()
+            .instance()
+            .get(&DataKey::RotationCooldown)
+            .unwrap_or(0u32)
+    }
+
+    /// Reject a signer-set change that arrives before the cooldown from the
+    /// previous change has elapsed. The very first change (no recorded
+    /// rotation yet) always succeeds so initial setup is never blocked.
+    fn check_rotation_cooldown(env: &Env) -> Result<(), ValidatorError> {
+        let cooldown = Self::read_rotation_cooldown(env);
+        if cooldown == 0 {
+            return Ok(());
+        }
+        let last: Option<u32> = env.storage().instance().get(&DataKey::LastRotationLedger);
+        match last {
+            None => Ok(()),
+            Some(last_ledger) => {
+                let now = env.ledger().sequence();
+                if now < last_ledger.saturating_add(cooldown) {
+                    return Err(ValidatorError::RotationCooldownActive);
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Record the current ledger as the last signer-set change for cooldown
+    /// accounting.
+    fn record_rotation(env: &Env) {
+        env.storage()
+            .instance()
+            .set(&DataKey::LastRotationLedger, &env.ledger().sequence());
         Self::bump_instance(env);
     }
 
@@ -480,12 +644,17 @@ impl MultisigValidator {
     /// Requires the admin's signature. The threshold must satisfy
     /// `0 < threshold <= signers.len()`, and the signer set must contain no
     /// duplicate addresses.
+    ///
+    /// Subject to the rotation cooldown: reconfiguring before the cooldown
+    /// from the previous signer-set change has elapsed reverts with
+    /// `RotationCooldownActive`. The very first configuration always succeeds.
     pub fn configure_signers(
         env: Env,
         signers: Vec<Address>,
         threshold: u32,
     ) -> Result<(), ValidatorError> {
         Self::require_admin(&env)?;
+        Self::check_rotation_cooldown(&env)?;
 
         let len = signers.len();
         // Reject duplicate signer addresses.
@@ -502,35 +671,118 @@ impl MultisigValidator {
             return Err(ValidatorError::InvalidThreshold);
         }
 
-        Self::write_admin_config(&env, &AdminMultisigConfig { signers, threshold });
+        Self::write_admin_config(
+            &env,
+            &AdminMultisigConfig {
+                signers: signers.clone(),
+                threshold,
+            },
+        );
+        Self::record_rotation(&env);
+        let now_ledger = env.ledger().sequence();
+        let now_ts = env.ledger().timestamp();
+        env.events().publish(
+            (symbol_short!("signers"), symbol_short!("config")),
+            (signers.len(), now_ledger, now_ts),
+        );
         Ok(())
     }
 
-    /// Update the required signature threshold. Requires the admin's signature.
-    /// Rejects a threshold of 0 or one that exceeds the number of active
-    /// signers (`InvalidThreshold`).
+    /// Propose, then later apply, a change to the required signature
+    /// threshold. Requires the admin's signature both times. Rejects a
+    /// threshold of 0 or one that exceeds the number of active signers
+    /// (`InvalidThreshold`) at propose time.
+    ///
+    /// Timelocked: the first call (no change pending) queues `threshold`
+    /// and emits `thr_prop` carrying the current and proposed threshold; a
+    /// later call once the delay has elapsed applies the queued value and
+    /// emits `thr_set` — the `threshold` argument on that second call is
+    /// ignored, since the queued value is what takes effect; a call in
+    /// between returns `TimelockNotElapsed`.
     pub fn set_threshold(env: Env, threshold: u32) -> Result<(), ValidatorError> {
         Self::require_admin(&env)?;
-
-        let mut config = Self::read_admin_config(&env)?;
+        let config = Self::read_admin_config(&env)?;
         if threshold == 0 || threshold > config.signers.len() {
             return Err(ValidatorError::InvalidThreshold);
         }
-        config.threshold = threshold;
-        Self::write_admin_config(&env, &config);
+
+        let now = env.ledger().sequence();
+        let pending: Option<PendingThresholdChange> = env
+            .storage()
+            .persistent()
+            .get(&DataKey::PendingThresholdChange);
+
+        match pending {
+            None => {
+                let proposal = PendingThresholdChange {
+                    threshold,
+                    execute_after: now.saturating_add(THRESHOLD_CHANGE_DELAY_LEDGERS),
+                };
+                env.storage()
+                    .persistent()
+                    .set(&DataKey::PendingThresholdChange, &proposal);
+                Self::bump_instance(&env);
+                env.events().publish(
+                    (symbol_short!("thr_prop"),),
+                    (config.threshold, proposal.threshold, proposal.execute_after),
+                );
+            }
+            Some(pending) => {
+                if now < pending.execute_after {
+                    return Err(ValidatorError::TimelockNotElapsed);
+                }
+                let mut config = config;
+                let old = config.threshold;
+                config.threshold = pending.threshold;
+                env.storage()
+                    .persistent()
+                    .remove(&DataKey::PendingThresholdChange);
+                Self::write_admin_config(&env, &config);
+                env.events()
+                    .publish((symbol_short!("thr_set"),), (old, pending.threshold));
+            }
+        }
         Ok(())
     }
 
     /// Update the required quorum signature threshold. Requires admin signature.
+    /// Subject to the same propose-then-apply timelock as `set_threshold`.
     pub fn set_quorum_threshold(env: Env, threshold: u32) -> Result<(), ValidatorError> {
         Self::set_threshold(env, threshold)
     }
 
+    /// Discard a queued threshold change before it applies. A no-op when
+    /// nothing is pending. Requires the admin's signature.
+    pub fn cancel_threshold_change(env: Env) -> Result<(), ValidatorError> {
+        Self::require_admin(&env)?;
+        if env
+            .storage()
+            .persistent()
+            .has(&DataKey::PendingThresholdChange)
+        {
+            env.storage()
+                .persistent()
+                .remove(&DataKey::PendingThresholdChange);
+            Self::bump_instance(&env);
+            env.events().publish((symbol_short!("thr_canc"),), ());
+        }
+        Ok(())
+    }
+
+    /// Returns the queued threshold change, if one is pending.
+    pub fn get_pending_threshold_change(env: Env) -> Option<PendingThresholdChange> {
+        env.storage()
+            .persistent()
+            .get(&DataKey::PendingThresholdChange)
+    }
+
     /// Add an address to the admin-managed signer set. Requires the admin's
     /// signature. Fails with `SignerAlreadyExists` if the address is already a
-    /// signer.
+    /// signer. Reverts with `RotationCooldownActive` when called before the
+    /// rotation cooldown from the previous signer-set change has elapsed.
     pub fn add_signer(env: Env, signer: Address) -> Result<(), ValidatorError> {
         Self::require_admin(&env)?;
+        Self::check_rotation_cooldown(&env)?;
 
         let mut config = Self::read_admin_config(&env)?;
         for i in 0..config.signers.len() {
@@ -538,16 +790,24 @@ impl MultisigValidator {
                 return Err(ValidatorError::SignerAlreadyExists);
             }
         }
-        config.signers.push_back(signer);
+        config.signers.push_back(signer.clone());
         Self::write_admin_config(&env, &config);
+        Self::record_rotation(&env);
+        env.events().publish(
+            (symbol_short!("signers"), symbol_short!("add")),
+            (signer, env.ledger().sequence(), env.ledger().timestamp()),
+        );
         Ok(())
     }
 
     /// Remove an address from the admin-managed signer set. Requires the admin's
     /// signature. Fails if the address is not a signer, or if removing it would
     /// leave fewer signers than the configured threshold (`InvalidThreshold`).
+    /// Reverts with `RotationCooldownActive` when called before the rotation
+    /// cooldown from the previous signer-set change has elapsed.
     pub fn remove_signer(env: Env, signer: Address) -> Result<(), ValidatorError> {
         Self::require_admin(&env)?;
+        Self::check_rotation_cooldown(&env)?;
 
         let mut config = Self::read_admin_config(&env)?;
         let mut found: Option<u32> = None;
@@ -564,7 +824,38 @@ impl MultisigValidator {
         }
         config.signers.remove(idx);
         Self::write_admin_config(&env, &config);
+        Self::record_rotation(&env);
+        env.events().publish(
+            (symbol_short!("signers"), symbol_short!("remove")),
+            (signer, env.ledger().sequence(), env.ledger().timestamp()),
+        );
         Ok(())
+    }
+
+    /// Configure the minimum cooldown in ledgers between successive
+    /// admin signer-set changes (`configure_signers` / `add_signer` /
+    /// `remove_signer`). Admin-only. `0` disables the cooldown.
+    pub fn set_rotation_cooldown(env: Env, cooldown_ledgers: u32) -> Result<(), ValidatorError> {
+        Self::require_admin(&env)?;
+        env.storage()
+            .instance()
+            .set(&DataKey::RotationCooldown, &cooldown_ledgers);
+        Self::bump_instance(&env);
+        env.events().publish(
+            (symbol_short!("signers"), symbol_short!("cooldown")),
+            (cooldown_ledgers, env.ledger().sequence()),
+        );
+        Ok(())
+    }
+
+    /// Return the configured rotation cooldown in ledgers (`0` = disabled).
+    pub fn get_rotation_cooldown(env: Env) -> u32 {
+        Self::read_rotation_cooldown(&env)
+    }
+
+    /// Return the ledger sequence of the last signer-set change, if any.
+    pub fn get_last_rotation_ledger(env: Env) -> Option<u32> {
+        env.storage().instance().get(&DataKey::LastRotationLedger)
     }
 
     /// Return the current admin-managed signer configuration.
@@ -575,10 +866,7 @@ impl MultisigValidator {
     /// Count how many of the presented `signers` are valid members of the
     /// admin-managed signer set. Duplicate presented addresses are counted once,
     /// and addresses not in the configured set are ignored.
-    pub fn count_valid_signers(
-        env: Env,
-        signers: Vec<Address>,
-    ) -> Result<u32, ValidatorError> {
+    pub fn count_valid_signers(env: Env, signers: Vec<Address>) -> Result<u32, ValidatorError> {
         let config = Self::read_admin_config(&env)?;
 
         let len = signers.len();
@@ -611,10 +899,7 @@ impl MultisigValidator {
 
     /// Returns `true` iff the number of distinct valid signers presented meets
     /// or exceeds the configured threshold.
-    pub fn verify_signatures(
-        env: Env,
-        signers: Vec<Address>,
-    ) -> Result<bool, ValidatorError> {
+    pub fn verify_signatures(env: Env, signers: Vec<Address>) -> Result<bool, ValidatorError> {
         let config = Self::read_admin_config(&env)?;
         let count = Self::count_valid_signers(env, signers)?;
         Ok(count >= config.threshold)
@@ -623,10 +908,7 @@ impl MultisigValidator {
     /// Like `verify_signatures` but reverts with `InsufficientWeight` when the
     /// number of valid signatures is below the configured threshold. Convenient
     /// as a single `?`-propagatable authorization gate.
-    pub fn enforce_signatures(
-        env: Env,
-        signers: Vec<Address>,
-    ) -> Result<(), ValidatorError> {
+    pub fn enforce_signatures(env: Env, signers: Vec<Address>) -> Result<(), ValidatorError> {
         if Self::verify_signatures(env, signers)? {
             Ok(())
         } else {
@@ -660,7 +942,9 @@ impl MultisigValidator {
             penalty_weight_reduction_pct,
             recovery_active_votes,
         };
-        env.storage().persistent().set(&DataKey::SlashingConfig, &config);
+        env.storage()
+            .persistent()
+            .set(&DataKey::SlashingConfig, &config);
         Self::bump_instance(&env);
         Ok(())
     }
@@ -870,10 +1154,7 @@ impl MultisigValidator {
     }
 
     /// Admin endpoint to reset a signer's penalty manually.
-    pub fn reset_signer_penalty(
-        env: Env,
-        signer: Address,
-    ) -> Result<(), ValidatorError> {
+    pub fn reset_signer_penalty(env: Env, signer: Address) -> Result<(), ValidatorError> {
         Self::require_admin(&env)?;
 
         // Reset for all accounts this signer might belong to
@@ -889,10 +1170,9 @@ impl MultisigValidator {
         // Store with a placeholder account; in production you'd iterate accounts
         // For now, this is a best-effort reset
         let admin = Self::get_admin(env.clone())?;
-        env.storage().persistent().set(
-            &DataKey::SignerVoteRecord(admin, signer),
-            &record,
-        );
+        env.storage()
+            .persistent()
+            .set(&DataKey::SignerVoteRecord(admin, signer), &record);
         Self::bump_instance(&env);
         Ok(())
     }
@@ -914,10 +1194,18 @@ impl MultisigValidator {
         min_weight_bps: u32,
     ) -> Result<(), ValidatorError> {
         Self::require_admin(&env)?;
-        if period_ledgers == 0 || decay_bps_per_period > BPS_DENOMINATOR || min_weight_bps > BPS_DENOMINATOR {
+        if period_ledgers == 0
+            || decay_bps_per_period > BPS_DENOMINATOR
+            || min_weight_bps > BPS_DENOMINATOR
+        {
             return Err(ValidatorError::InvalidThreshold);
         }
-        let cfg = DecayConfig { grace_ledgers, decay_bps_per_period, period_ledgers, min_weight_bps };
+        let cfg = DecayConfig {
+            grace_ledgers,
+            decay_bps_per_period,
+            period_ledgers,
+            min_weight_bps,
+        };
         env.storage().instance().set(&DataKey::DecayConfig, &cfg);
         Self::bump_instance(&env);
         Ok(())

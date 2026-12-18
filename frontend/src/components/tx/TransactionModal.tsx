@@ -13,7 +13,10 @@ import {
   Sparkles,
   X,
 } from "lucide-react";
+import { announce } from "../../lib/announcer";
+import CopyValueButton from "../CopyValueButton";
 import {
+  describeTransactionAnnouncement,
   formatTransactionErrorMessage,
   getTransactionExplorerLinks,
   shortenAddress,
@@ -115,6 +118,14 @@ export default function TransactionModal({
       document.body.style.overflow = previousOverflow;
     };
   }, [isOpen]);
+
+  // Announce each phase transition (including success/failure) to screen
+  // readers without moving focus out of the dialog.
+  useEffect(() => {
+    if (!isOpen) return;
+    const announcement = describeTransactionAnnouncement(transactionType, phase, errorMessage);
+    if (announcement) announce(announcement.message, { priority: announcement.priority });
+  }, [isOpen, phase, transactionType, errorMessage]);
 
   if (!isOpen || phase === "idle") return null;
 
@@ -236,9 +247,10 @@ export default function TransactionModal({
                   <p className="text-[11px] uppercase tracking-[0.2em] text-slate-500">
                     Transaction Hash
                   </p>
-                  <p className="mt-2 font-mono text-sm text-slate-100" title={hash}>
-                    {shortenAddress(hash)}
-                  </p>
+                  <div className="mt-2 inline-flex items-center gap-1 font-mono text-sm text-slate-100">
+                    <span title={hash}>{shortenAddress(hash)}</span>
+                    <CopyValueButton key={hash} value={hash} label="transaction hash" />
+                  </div>
                 </div>
 
                 <div className="flex flex-wrap gap-2">
