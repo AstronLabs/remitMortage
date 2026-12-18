@@ -103,6 +103,14 @@ import type { AuthenticatedRequest } from "../middleware/auth.js";
 import { countryForBorrower, paymentCutoff } from "../services/businessCalendar.js";
 import { checkReapplicationCooldown } from "../services/reapplicationCooldown.js";
 import {
+  MAX_OFFER_SCENARIOS,
+  OfferScenarioError,
+  parseScenario,
+  parseScenarioList,
+  quoteScenario,
+  quoteScenarios,
+} from "../services/loanOffer.js";
+import {
   decodeCursor,
   parsePageQuery,
   InvalidPaginationError,
@@ -172,10 +180,125 @@ function missingExpectedVersionResponse(res: Response) {
   });
 }
 
+// ── Offer scenarios (issue #1176) ───────────────────────────────────────────
+
+/**
+ * @openapi
+ * /api/loan/offers/scenario:
+ *   post:
+ *     summary: Compute one loan offer for a property price, down payment and term
+ *     description: >-
+ *       Priced at the authenticated applicant's rate from the current rate
+ *       sheet. This is exactly what each entry of /api/loan/offers/scenarios
+ *       returns for the same inputs.
+ *     tags:
+ *       - Loan
+ *     security:
+ *       - BearerAuth: []
+ *     requestBody:
+ *       required: true
+ *       content:
+ *         application/json:
+ *           schema:
+ *             type: object
+ *             required: [propertyPrice, downPayment, termMonths]
+ *             properties:
+ *               propertyPrice: { type: number }
+ *               downPayment: { type: number }
+ *               termMonths: { type: integer, minimum: 1, maximum: 480 }
+ *     responses:
+ *       200:
+ *         description: "`{ offer }`"
+ *       400:
+ *         description: Invalid scenario.
+ * /api/loan/offers/scenarios:
+ *   post:
+ *     summary: Compute several loan offers in one request for side-by-side comparison
+ *     description: >-
+ *       Accepts up to 10 scenarios and returns one offer per scenario, in
+ *       request order. Every offer is identical to what the single-scenario
+ *       endpoint returns for the same inputs. More than 10 scenarios is
+ *       rejected with 400 `too_many_scenarios`.
+ *     tags:
+ *       - Loan
+ *     security:
+ *       - BearerAuth: []
+ *     requestBody:
+ *       required: true
+ *       content:
+ *         application/json:
+ *           schema:
+ *             type: object
+ *             required: [scenarios]
+ *             properties:
+ *               scenarios:
+ *                 type: array
+ *                 minItems: 1
+ *                 maxItems: 10
+ *                 items:
+ *                   type: object
+ *                   required: [propertyPrice, downPayment, termMonths]
+ *                   properties:
+ *                     propertyPrice: { type: number }
+ *                     downPayment: { type: number }
+ *                     termMonths: { type: integer, minimum: 1, maximum: 480 }
+ *     responses:
+ *       200:
+ *         description: "`{ offers }`, one per scenario in request order."
+ *       400:
+ *         description: Invalid scenario, empty list, or more scenarios than the cap.
+ */
+function offerError(res: Response, err: unknown) {
+  if (err instanceof OfferScenarioError) {
+    return res.status(err.httpStatus).json({
+      error: err.code,
+      message: err.message,
+      ...(err.code === "too_many_scenarios" ? { maxScenarios: MAX_OFFER_SCENARIOS } : {}),
+    });
+  }
+  logger.error("Loan offer scenario error", { err });
+  return res.status(500).json({ error: "failed_to_compute_offer" });
+}
+
+loanRouter.post("/offers/scenario", async (req, res) => {
+  const walletAddress = (req as AuthenticatedRequest).user?.walletAddress;
+  if (!walletAddress) return res.status(401).json({ error: "unauthorized" });
+  try {
+    const offer = await quoteScenario(walletAddress, parseScenario(req.body));
+    return res.json({ offer });
+  } catch (err) {
+    return offerError(res, err);
+  }
+});
+
+loanRouter.post("/offers/scenarios", async (req, res) => {
+  const walletAddress = (req as AuthenticatedRequest).user?.walletAddress;
+  if (!walletAddress) return res.status(401).json({ error: "unauthorized" });
+  try {
+    const offers = await quoteScenarios(walletAddress, parseScenarioList(req.body?.scenarios));
+    return res.json({ offers });
+  } catch (err) {
+    return offerError(res, err);
+  }
+});
+
 // POST /api/loan/apply
 loanRouter.post("/apply", requireRpcAvailable(), idempotencyMiddleware, validatePositiveNumber("amount"), async (req, res) => {
   try {
-    const { borrowerAddress, amount, fullName, address, idDocumentNumber, taxId } = req.body ?? {};
+    const {
+      borrowerAddress,
+      amount,
+      fullName,
+      address,
+      idDocumentNumber,
+      taxId,
+      coApplicantEmail,
+      coApplicantPhone,
+    } = req.body ?? {};
+    const hasCoApplicant = coApplicantEmail !== undefined || coApplicantPhone !== undefined;
+    if (hasCoApplicant && coApplicantEmail !== undefined && coApplicantPhone !== undefined) {
+      return res.status(400).json({ error: "invalid_contact", message: "Provide either coApplicantEmail or coApplicantPhone" });
+    }
 
       if (!borrowerAddress) {
         return res.status(400).json({
@@ -184,6 +307,16 @@ loanRouter.post("/apply", requireRpcAvailable(), idempotencyMiddleware, validate
           message: "borrowerAddress is required",
         });
       }
+
+    if (
+      hasCoApplicant &&
+      (req as AuthenticatedRequest).user?.walletAddress !== borrowerAddress
+    ) {
+      return res.status(403).json({
+        error: "not_application_owner",
+        message: "Only the authenticated primary applicant can invite a co-applicant",
+      });
+    }
 
       try {
         StrKey.decodeEd25519PublicKey(borrowerAddress);
@@ -269,6 +402,13 @@ loanRouter.post("/apply", requireRpcAvailable(), idempotencyMiddleware, validate
     const app = await createApplication(borrowerAddress, String(amount), undefined, {
       channel, useProgress: (req as AuthenticatedRequest).user?.walletAddress === borrowerAddress,
     });
+    if (hasCoApplicant) {
+      const drafted = await updateApplication(app.id, { status: "Draft" });
+      if (!drafted) {
+        return res.status(404).json({ error: "application_not_found" });
+      }
+      app.status = drafted.status;
+    }
     if (taxId) {
       await recordApplicantTaxIdHash(borrowerAddress, String(taxId));
     }
@@ -281,6 +421,39 @@ loanRouter.post("/apply", requireRpcAvailable(), idempotencyMiddleware, validate
       logger.warn(
         `Application ${app.id} held for manual review: tax ID matches ${taxIdMatches.length} other applicant(s)`
       );
+    }
+
+    if (hasCoApplicant) {
+      if (dupStatus === "MANUAL_REVIEW") {
+        await prisma.loanApplication.update({
+          where: { id: app.id },
+          data: { manualReviewReason: "DUPLICATE_APPLICANT", version: { increment: 1 } },
+        });
+        app.manualReviewReason = "DUPLICATE_APPLICANT";
+      }
+      try {
+        const invitation = await createCoApplicantInvitation({
+          loanApplicationId: app.id,
+          inviterAddress: borrowerAddress,
+          email: coApplicantEmail,
+          phone: coApplicantPhone,
+        });
+        return res.status(201).json({
+          ...app,
+          duplicateCheck: dupDetails,
+          jointApplication: true,
+          coApplicantInvitation: { id: invitation.id, expiresAt: invitation.expiresAt },
+        });
+      } catch (error) {
+        if (error instanceof CoApplicantInvitationError) {
+          return res.status(error.status).json({
+            error: error.code,
+            message: error.message,
+            loanApplicationId: app.id,
+          });
+        }
+        throw error;
+      }
     }
 
     if (dupStatus === "MANUAL_REVIEW") {
@@ -321,6 +494,41 @@ loanRouter.post("/apply", requireRpcAvailable(), idempotencyMiddleware, validate
   } catch (error) {
     logger.error("Loan apply error", { error });
     return res.status(500).json({ error: "failed_to_create_application" });
+  }
+});
+
+loanRouter.post("/:id/co-applicant-invitation", async (req, res) => {
+  const inviterAddress = (req as AuthenticatedRequest).user?.walletAddress;
+  if (!inviterAddress) return res.status(401).json({ error: "unauthorized" });
+  try {
+    const invitation = await createCoApplicantInvitation({
+      loanApplicationId: String(req.params.id),
+      inviterAddress,
+      email: req.body?.email,
+      phone: req.body?.phone,
+    });
+    return res.status(201).json({ invitation });
+  } catch (error) {
+    if (error instanceof CoApplicantInvitationError) {
+      return res.status(error.status).json({ error: error.code, message: error.message });
+    }
+    logger.error("Co-applicant invitation failed", { error });
+    return res.status(500).json({ error: "co_applicant_invitation_failed" });
+  }
+});
+
+loanRouter.post("/co-applicant/submit", async (req, res) => {
+  const walletAddress = (req as AuthenticatedRequest).user?.walletAddress;
+  if (!walletAddress) return res.status(401).json({ error: "unauthorized" });
+  try {
+    const result = await submitCoApplicantSection(req.body?.token, walletAddress, req.body?.section);
+    return res.status(200).json({ applicationId: result.loanApplicationId, submittedAt: result.submittedAt });
+  } catch (error) {
+    if (error instanceof CoApplicantInvitationError) {
+      return res.status(error.status).json({ error: error.code, message: error.message });
+    }
+    logger.error("Co-applicant section submission failed", { error });
+    return res.status(500).json({ error: "co_applicant_submission_failed" });
   }
 });
 
@@ -524,7 +732,9 @@ loanRouter.post("/:id/approve", requireRpcAvailable(), idempotencyMiddleware, as
           template: "loan_status_update",
           loanId: id,
           status: "Approved",
-        })
+        }),
+        0,
+        app.borrowerAddress
       );
 
       await queueNotification(
@@ -801,7 +1011,9 @@ loanRouter.post("/:id/trigger-payment-due", async (req, res) => {
         template: "repayment_reminder",
         amount: targetAmount,
         dueDate: targetDueDate,
-      })
+      }),
+      0,
+      app.borrowerAddress
     );
 
     const webhookNotif = await queueNotification(

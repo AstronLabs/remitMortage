@@ -18,6 +18,7 @@ use crate::deprecation::DeprecationKey;
 use crate::batched_migration::MigrationKey;
 use crate::early_exit_fee::EarlyExitKey;
 use crate::first_loss_reserve::FirstLossReserveKey;
+use crate::grace_cap::GraceCapKey;
 use crate::hardship_extension::HardshipExtensionKey;
 use crate::liquidity_reserve::ReserveKey;
 use crate::pause_reason::PauseReasonKey;
@@ -189,6 +190,10 @@ fn test_storage_keys_do_not_collide() {
         Used(id.clone()),
         HardshipApproved(id.clone()),
     ));
+    cases.extend(key_cases!(&env, GraceCapKey;
+        LifetimeCap,
+        LoanGraceCount(id.clone()),
+    ));
 
     let types_src = include_str!("types.rs");
     assert_storage_keys(
@@ -207,6 +212,7 @@ fn test_storage_keys_do_not_collide() {
             ("ReferralKey", include_str!("referral.rs")),
             ("ServicingKey", include_str!("servicing_transfer.rs")),
             ("HardshipExtensionKey", include_str!("hardship_extension.rs")),
+            ("GraceCapKey", include_str!("grace_cap.rs")),
             ("EarlyExitKey", include_str!("early_exit_fee.rs")),
             ("TermYieldKey", include_str!("term_yield.rs")),
         ],

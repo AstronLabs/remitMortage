@@ -280,6 +280,10 @@ model Applicant {
   /// #1202), e.g. extra time or always speaking to a person. Encrypted at
   /// rest. Shown to staff only and never read by scoring or underwriting.
   accessibilityPreference   String?
+  /// Language the applicant wants communications in (issue #1179): one of the
+  /// codes in services/languageDetection SUPPORTED_LANGUAGES. Null means no
+  /// preference was set, and communications use DEFAULT_LANGUAGE ("en").
+  preferredLanguage         String?
   createdAt          DateTime           @default(now())
   updatedAt          DateTime           @updatedAt
   verificationResults VerificationResult[]
@@ -551,6 +555,8 @@ model LoanApplication {
   servicer               String?
   servicerContact        String?
   servicingTransfers     LoanServicingTransfer[]
+  externalServicingEvents ExternalServicingEvent[]
+  coApplicantInvitation  CoApplicantInvitation?
   offeringWatches        OfferingWatch[]
   reviewStageTimers      LoanReviewStageTimer[]
 
@@ -638,6 +644,17 @@ enum ServicingTransferStatus {
   COMPLETED
 }
 
+enum CoApplicantContactType {
+  EMAIL
+  PHONE
+}
+
+enum CoApplicantInvitationStatus {
+  INVITED
+  SUBMITTED
+  EXPIRED
+}
+
 /// Append-only history of servicing rights transfers for a loan. Rows are
 /// never overwritten, so every prior servicer stays queryable.
 model LoanServicingTransfer {
@@ -661,9 +678,59 @@ model LoanServicingTransfer {
   /// uses to separate pre- and post-transfer delinquency on this loan.
   missedPaymentsAtTransfer Int?
 
+  /// What changes for the borrower's payment method under the new servicer
+  /// (issue #1180), e.g. new remittance details. Null means nothing changes.
+  paymentMethodChange String?
+
+  /// When the pre-effective-date reminder went out; null until it does, so
+  /// the reminder is sent at most once per transfer.
+  reminderSentAt DateTime?
+
   @@index([loanApplicationId, createdAt])
   // Backs the job that applies due transfers: WHERE status = 'SCHEDULED' AND effectiveDate <= now()
   @@index([status, effectiveDate])
+}
+
+/// Idempotency and conflict record for changes imported from an external
+/// servicer. Conflicts are retained for review and never mutate the loan.
+model ExternalServicingEvent {
+  id                String          @id @default(uuid())
+  servicer          String
+  externalEventId   String
+  loanApplicationId String
+  loanApplication   LoanApplication @relation(fields: [loanApplicationId], references: [id], onDelete: Cascade)
+  fromStatus        String
+  toStatus          String
+  outcome           String
+  conflictReason    String?
+  occurredAt        DateTime?
+  createdAt         DateTime        @default(now())
+
+  @@unique([servicer, externalEventId])
+  @@index([outcome, createdAt])
+  @@index([loanApplicationId, createdAt])
+}
+
+/// One-time, expiring invitation for the co-applicant to submit their section
+/// from their own authenticated wallet session. Contact and form data are
+/// encrypted at rest; the raw invitation token is never persisted.
+model CoApplicantInvitation {
+  id                String                      @id @default(uuid())
+  loanApplicationId String                      @unique
+  loanApplication   LoanApplication             @relation(fields: [loanApplicationId], references: [id], onDelete: Cascade)
+  contactType       CoApplicantContactType
+  contactEnc        String
+  tokenHash         String                      @unique
+  status            CoApplicantInvitationStatus @default(INVITED)
+  invitedByAddress  String
+  submittedByWallet String?
+  sectionDataEnc    String?
+  expiresAt         DateTime
+  submittedAt       DateTime?
+  createdAt         DateTime                    @default(now())
+  updatedAt         DateTime                    @updatedAt
+
+  @@index([status, expiresAt])
 }
 
 enum AutoRejectionRuleType {
@@ -1078,6 +1145,8 @@ model WebhookSubscription {
   ownerAddress String?
   /// Payload contract selected by the subscriber. New subscriptions use v2.
   webhookSchemaVersion Int                       @default(2)
+  /// Optional per-topic allow-list of event subtype strings.
+  subtypeFilters Json?
   /// Set when the selected version is approaching removal.
   deprecationNotifiedAt DateTime?
   createdAt   DateTime                  @default(now())

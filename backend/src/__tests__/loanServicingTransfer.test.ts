@@ -30,6 +30,7 @@ const loans: Loan[] = [];
 const transfers: any[] = [];
 const mockNotifications: any[] = [];
 const mockAudit: any[] = [];
+const mockLanguages = new Map<string, string>();
 
 jest.mock("../config.js", () => ({
   loadConfig: () => ({ adminApiKey: "test-admin-key" }),
@@ -41,15 +42,28 @@ jest.mock("../utils/logger.js", () => ({
 jest.mock("../services/audit.js", () => ({
   logAudit: (entry: any) => mockAudit.push(entry),
 }));
+// The route needs a fresh admin re-authentication; that guard has its own tests.
+jest.mock("../services/adminReauthentication.js", () => ({
+  requireRecentAdminReauthentication: (_req: any, _res: any, next: () => void) => next(),
+}));
+// Onboarding checklist gating has its own tests; here every servicer is onboarded.
+jest.mock("../services/servicerOnboarding.js", () => ({ isServicerOnboardingComplete: () => true }));
 jest.mock("../services/webhook.js", () => ({ sendWebhook: jest.fn() }));
 jest.mock("../jobs/escrowReconciliation.js", () => ({ runEscrowReconciliation: jest.fn() }));
 jest.mock("../services/inviteCode.js", () => ({ promoteWaitlistBatch: jest.fn() }));
-jest.mock("../services/loanStore.js", () => ({ bulkReviewApplications: jest.fn() }));
+// The route reads the loan amount for the four-eyes threshold check; a small
+// amount keeps these tests on the direct (below-threshold) path.
+jest.mock("../services/loanStore.js", () => ({
+  bulkReviewApplications: jest.fn(),
+  getApplication: jest.fn(async (id: string) => (loans.some((l) => l.id === id) ? { id, amount: "10000" } : null)),
+}));
 
 jest.mock("../services/db.js", () => {
   const matches = (row: any, where: any) =>
     Object.entries(where).every(([k, v]: [string, any]) => {
-      if (v && typeof v === "object" && "lte" in v) return row[k] <= v.lte;
+      if (v && typeof v === "object" && ("lte" in v || "gt" in v)) {
+        return (!("lte" in v) || row[k] <= v.lte) && (!("gt" in v) || row[k] > v.gt);
+      }
       return row[k] === v;
     });
   const prisma: any = {
@@ -75,10 +89,15 @@ jest.mock("../services/db.js", () => {
     },
     loanServicingTransfer: {
       findFirst: jest.fn(async ({ where }: any) => transfers.find((t) => matches(t, where)) ?? null),
-      findMany: jest.fn(async ({ where }: any) =>
+      findMany: jest.fn(async ({ where, include }: any) =>
         transfers
           .filter((t) => matches(t, where))
           .sort((a, b) => a.effectiveDate - b.effectiveDate)
+          .map((t) =>
+            include?.loanApplication
+              ? { ...t, loanApplication: loans.find((l) => l.id === t.loanApplicationId) }
+              : t
+          )
       ),
       create: jest.fn(async ({ data }: any) => {
         const row = {
@@ -86,6 +105,8 @@ jest.mock("../services/db.js", () => {
           status: "SCHEDULED",
           notifiedAt: null,
           completedAt: null,
+          reminderSentAt: null,
+          paymentMethodChange: null,
           createdAt: new Date(Date.now() + transfers.length),
           ...data,
         };
@@ -96,6 +117,12 @@ jest.mock("../services/db.js", () => {
         const row = transfers.find((t) => t.id === where.id);
         Object.assign(row, data);
         return { ...row };
+      }),
+    },
+    applicant: {
+      findFirst: jest.fn(async ({ where }: any) => {
+        const language = mockLanguages.get(where.stellarAddress);
+        return { id: `applicant-${where.stellarAddress}`, preferredLanguage: language ?? null };
       }),
     },
     $transaction: jest.fn(async (ops: Promise<unknown>[]) => Promise.all(ops)),
@@ -110,7 +137,11 @@ jest.mock("../services/db.js", () => {
 });
 
 import { adminRouter } from "../routes/admin.js";
-import { applyDueServicingTransfers } from "../services/loanServicing.js";
+import {
+  SERVICING_TRANSFER_REMINDER_LEAD_DAYS,
+  applyDueServicingTransfers,
+  sendServicingTransferReminders,
+} from "../services/loanServicing.js";
 
 const app = express();
 app.use(express.json());
@@ -136,6 +167,7 @@ beforeEach(() => {
   transfers.length = 0;
   mockNotifications.length = 0;
   mockAudit.length = 0;
+  mockLanguages.clear();
   loans.push({
     id: "loan-1",
     status: "Repaying",
@@ -223,6 +255,124 @@ describe("notification dispatch", () => {
 
     // Notified at initiation, while the loan is still with the old servicer.
     expect(loans[0].servicer).toBeNull();
+  });
+});
+
+describe("borrower notice at initiation", () => {
+  const borrowerNotices = () => mockNotifications.filter((n) => n.walletAddress === BORROWER);
+
+  it("tells the borrower the new servicer, effective date and contact the moment it is initiated", async () => {
+    const effectiveDate = future(15);
+    const res = await transfer("loan-1", { ...validBody(), effectiveDate });
+    expect(res.status).toBe(201);
+
+    // Fired during initiation, before the effective date and before any job runs.
+    expect(borrowerNotices()).toHaveLength(1);
+    const [notice] = borrowerNotices();
+    expect(notice.message).toContain("Acme Loan Servicing");
+    expect(notice.message).toContain(effectiveDate.slice(0, 10));
+    expect(notice.message).toContain("support@acme.example, +1 555 0100");
+    expect(notice.metadata).toMatchObject({ type: "LOAN_SERVICING_TRANSFER", role: "borrower" });
+    expect(loans[0].servicer).toBeNull();
+  });
+
+  it("says the payment method is unchanged when nothing changes", async () => {
+    await transfer("loan-1", validBody());
+    const [notice] = borrowerNotices();
+    expect(notice.message).toContain("Your payment method does not change.");
+    expect(notice.metadata.paymentMethodChange).toBeNull();
+  });
+
+  it("states what changes for the payment method when something does", async () => {
+    await transfer("loan-1", {
+      ...validBody(),
+      paymentMethodChange: "  Send payments to the new remittance address from the effective date  ",
+    });
+    const [notice] = borrowerNotices();
+    expect(notice.message).toContain(
+      "Payment method change: Send payments to the new remittance address from the effective date"
+    );
+    expect(notice.message).not.toContain("does not change.");
+    expect(transfers[0].paymentMethodChange).toBe(
+      "Send payments to the new remittance address from the effective date"
+    );
+  });
+
+  it("rejects a non-text paymentMethodChange", async () => {
+    const res = await transfer("loan-1", { ...validBody(), paymentMethodChange: 42 });
+    expect(res.status).toBe(400);
+    expect(res.body.error).toBe("invalid_field");
+  });
+
+  it("writes the borrower notice in their stored language", async () => {
+    mockLanguages.set(BORROWER, "es");
+    await transfer("loan-1", validBody());
+    const [notice] = borrowerNotices();
+    expect(notice.title).toBe("El administrador de su préstamo está cambiando");
+    expect(notice.message).toContain("Acme Loan Servicing");
+    expect(notice.message).toContain("Su método de pago no cambia.");
+  });
+});
+
+describe("borrower reminder before the effective date", () => {
+  const reminders = () => mockNotifications.filter((n) => n.metadata?.type === "LOAN_SERVICING_TRANSFER_REMINDER");
+  const daysAhead = (days: number) => new Date(Date.now() + days * 86_400_000);
+
+  it("reminds the borrower once the effective date is within the lead window", async () => {
+    await transfer("loan-1", { ...validBody(), effectiveDate: future(15), paymentMethodChange: "New remittance address" });
+    // Move the first notice back in time, as it would be by the time the window opens.
+    transfers[0].notifiedAt = new Date(Date.now() - 12 * 86_400_000);
+
+    expect(await sendServicingTransferReminders(daysAhead(5))).toBe(0);
+    expect(reminders()).toHaveLength(0);
+
+    const now = daysAhead(15 - SERVICING_TRANSFER_REMINDER_LEAD_DAYS + 0.5);
+    expect(await sendServicingTransferReminders(now)).toBe(1);
+
+    expect(reminders()).toHaveLength(1);
+    const [reminder] = reminders();
+    expect(reminder.walletAddress).toBe(BORROWER);
+    expect(reminder.message).toContain("Acme Loan Servicing");
+    expect(reminder.message).toContain("support@acme.example");
+    expect(reminder.message).toContain("Payment method change: New remittance address");
+    expect(transfers[0].reminderSentAt).toEqual(now);
+    // The loan is still with the old servicer: the reminder fires before the effective date.
+    expect(loans[0].servicer).toBeNull();
+  });
+
+  it("sends the reminder only once per transfer", async () => {
+    await transfer("loan-1", { ...validBody(), effectiveDate: future(15) });
+    transfers[0].notifiedAt = new Date(Date.now() - 12 * 86_400_000);
+    const now = daysAhead(14);
+
+    expect(await sendServicingTransferReminders(now)).toBe(1);
+    expect(await sendServicingTransferReminders(daysAhead(14.5))).toBe(0);
+    expect(reminders()).toHaveLength(1);
+  });
+
+  it("does not remind once the transfer has already taken effect", async () => {
+    await transfer("loan-1", { ...validBody(), effectiveDate: future(15) });
+    transfers[0].notifiedAt = new Date(Date.now() - 12 * 86_400_000);
+
+    const afterEffective = daysAhead(16);
+    await applyDueServicingTransfers(afterEffective);
+    expect(await sendServicingTransferReminders(afterEffective)).toBe(0);
+    expect(reminders()).toHaveLength(0);
+  });
+
+  it("skips the reminder when the first notice was itself sent inside the window", async () => {
+    await transfer("loan-1", { ...validBody(), effectiveDate: future(2) });
+    expect(await sendServicingTransferReminders(new Date())).toBe(0);
+    expect(reminders()).toHaveLength(0);
+  });
+
+  it("writes the reminder in the borrower's stored language", async () => {
+    mockLanguages.set(BORROWER, "fr");
+    await transfer("loan-1", { ...validBody(), effectiveDate: future(15) });
+    transfers[0].notifiedAt = new Date(Date.now() - 12 * 86_400_000);
+
+    await sendServicingTransferReminders(daysAhead(14));
+    expect(reminders()[0].title).toBe("Rappel : le gestionnaire de votre prêt change bientôt");
   });
 });
 

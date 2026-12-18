@@ -18,6 +18,12 @@ import {
   parseAccessibilityPreference,
   setAccessibilityPreference,
 } from "../services/accessibilityPreference.js";
+import {
+  getPreferredLanguageByAddress,
+  parsePreferredLanguage,
+  setPreferredLanguage,
+} from "../services/applicantLanguage.js";
+import { DEFAULT_LANGUAGE, SUPPORTED_LANGUAGES } from "../services/languageDetection.js";
 import logger from "../utils/logger.js";
 
 export const userRouter = Router();
@@ -261,6 +267,96 @@ userRouter.put("/accessibility-preference", async (req: AuthenticatedRequest, re
     return res.json({ accessibilityPreference });
   } catch (error) {
     logger.error("Failed to update accessibility preference", { walletAddress, error });
+    return res.status(500).json({ error: "internal_error" });
+  }
+});
+
+/**
+ * @openapi
+ * /api/user/language-preference:
+ *   get:
+ *     summary: Read the applicant's preferred communication language
+ *     description: >-
+ *       Returns the stored preference, plus the language communications are
+ *       actually sent in: the stored preference, or the default ("en") when
+ *       none is set.
+ *     tags:
+ *       - User Communication Preferences
+ *     security:
+ *       - BearerAuth: []
+ *     responses:
+ *       200:
+ *         description: "`{ preferredLanguage, effectiveLanguage, supported }`; preferredLanguage is null when unset."
+ *       404:
+ *         description: No applicant record for this wallet.
+ *   put:
+ *     summary: Set or clear the applicant's preferred communication language
+ *     description: >-
+ *       Every later email and notification to the applicant is rendered in
+ *       this language. Send null or an empty string to clear it and fall back
+ *       to the default.
+ *     tags:
+ *       - User Communication Preferences
+ *     security:
+ *       - BearerAuth: []
+ *     requestBody:
+ *       required: true
+ *       content:
+ *         application/json:
+ *           schema:
+ *             type: object
+ *             properties:
+ *               preferredLanguage: { type: string, nullable: true, enum: [en, es, fr, pt] }
+ *     responses:
+ *       200:
+ *         description: The stored preference and the language now in effect.
+ *       400:
+ *         description: Not a string, or not a supported language.
+ *       404:
+ *         description: No applicant record for this wallet.
+ */
+function languagePreferenceBody(preferredLanguage: string | null) {
+  return {
+    preferredLanguage,
+    effectiveLanguage: preferredLanguage ?? DEFAULT_LANGUAGE,
+    supported: SUPPORTED_LANGUAGES,
+  };
+}
+
+userRouter.get("/language-preference", async (req: AuthenticatedRequest, res: Response) => {
+  const walletAddress = req.user?.walletAddress;
+  if (!walletAddress) {
+    return res.status(401).json({ error: "unauthorized", message: "User wallet address required" });
+  }
+  try {
+    const preferredLanguage = await getPreferredLanguageByAddress(walletAddress);
+    if (preferredLanguage === undefined) {
+      return res.status(404).json({ error: "applicant_not_found" });
+    }
+    return res.json(languagePreferenceBody(preferredLanguage));
+  } catch (error) {
+    logger.error("Failed to read language preference", { walletAddress, error });
+    return res.status(500).json({ error: "internal_error" });
+  }
+});
+
+userRouter.put("/language-preference", async (req: AuthenticatedRequest, res: Response) => {
+  const walletAddress = req.user?.walletAddress;
+  if (!walletAddress) {
+    return res.status(401).json({ error: "unauthorized", message: "User wallet address required" });
+  }
+  const parsed = parsePreferredLanguage(req.body?.preferredLanguage);
+  if (!parsed.ok) {
+    return res.status(400).json({ error: "invalid_preferred_language", message: parsed.message });
+  }
+  try {
+    const preferredLanguage = await setPreferredLanguage(walletAddress, parsed.value);
+    if (preferredLanguage === undefined) {
+      return res.status(404).json({ error: "applicant_not_found" });
+    }
+    return res.json(languagePreferenceBody(preferredLanguage));
+  } catch (error) {
+    logger.error("Failed to update language preference", { walletAddress, error });
     return res.status(500).json({ error: "internal_error" });
   }
 });

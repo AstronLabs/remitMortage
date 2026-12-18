@@ -768,6 +768,11 @@ pub enum PoolExtKey {
     /// (incremented on disbursement, decremented on principal repayment, refund,
     /// or default write-off).
     OutstandingPrincipal,
+    /// Admin-set per-call cap on `emergency_withdraw`. Absent or zero
+    /// disables emergency withdrawals.
+    EmergencyWithdrawCap,
+    /// Cumulative amount moved out through `emergency_withdraw`.
+    TotalEmergencyWithdrawn,
     /// Active utilization-based kinked borrow rate curve configuration.
     BorrowRateCurve,
     /// Pending timelocked borrow rate curve change.

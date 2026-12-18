@@ -13,6 +13,7 @@ import { sendWebhook } from "./webhook.js";
 import { queueService } from "./queueService.js";
 import { getCurrentTenant } from "./tenant.js";
 import { isPhoneVerified } from "./phoneVerification.js";
+import { withApplicantLocale } from "./applicantLanguage.js";
 
 export type NotificationType = "EMAIL" | "WEBHOOK" | "SMS" | "PUSH";
 
@@ -158,8 +159,17 @@ export async function queueNotification(
   recipient: string,
   type: NotificationType,
   content: string,
-  delayMs: number = 0
+  delayMs: number = 0,
+  /**
+   * Wallet of the applicant this notification is for. When given, an email
+   * payload is rendered in their stored language (issue #1179), falling back
+   * to the default language when they have none.
+   */
+  applicantAddress?: string
 ) {
+  if (type === "EMAIL") {
+    content = await withApplicantLocale(content, applicantAddress);
+  }
   const createData: any = {
     recipient,
     type,
@@ -360,7 +370,10 @@ export async function dispatchNotification(id: string): Promise<boolean> {
  * Internal helper to dispatch SMS messages.
  */
 async function handleSmsDispatch(recipient: string, content: string): Promise<boolean> {
-  logger.info(`[SMS Dispatcher] Sending SMS to ${recipient}: "${content}"`);
+  logger.info("[SMS Dispatcher] Sending SMS", {
+    recipient,
+    contentLength: content.length,
+  });
   // Simulated SMS provider integration (e.g. Twilio / MessageBird)
   return true;
 }
