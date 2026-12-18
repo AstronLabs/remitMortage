@@ -4,6 +4,10 @@
 import { Router } from "express";
 import { validateBorrowerParams } from "../middleware/validate.js";
 import { getApplicant, getBorrowerStatus } from "../services/db.js";
+import {
+  createApplicantExportJob,
+  getApplicantExportJob,
+} from "../services/applicantDataExport.js";
 import { requireBorrowerAddressOwnership } from "../security/requireResourceOwnership.js";
 import type { AuthenticatedRequest } from "../middleware/auth.js";
 import { explainScore } from "../services/scoreExplanation.js";
@@ -215,3 +219,54 @@ function computeProgress(deposited: string, target: string): number {
     return 0;
   }
 }
+
+borrowerRouter.post("/data-export", async (req: AuthenticatedRequest, res) => {
+  const requesterId = req.user?.address ?? req.user?.id ?? "";
+  const requestedApplicantId =
+    typeof req.body?.applicantId === "string"
+      ? req.body.applicantId
+      : requesterId;
+
+  if (!requesterId || requesterId !== requestedApplicantId) {
+    return res.status(403).json({ error: "forbidden" });
+  }
+
+  try {
+    const applicant = await getApplicant(requesterId);
+    const job = createApplicantExportJob(
+      requesterId,
+      requestedApplicantId,
+      (applicant as Record<string, unknown> | null) ?? {
+        applicantId: requesterId,
+      },
+    );
+    return res.status(202).json({
+      jobId: job.jobId,
+      status: job.status,
+      format: job.format,
+      createdAt: job.createdAt,
+    });
+  } catch (error) {
+    const status = (error as { statusCode?: number }).statusCode ?? 500;
+    return res.status(status).json({ error: "export_request_failed" });
+  }
+});
+
+borrowerRouter.get("/data-export/:jobId", (req: AuthenticatedRequest, res) => {
+  const requesterId = req.user?.address ?? req.user?.id ?? "";
+  try {
+    const job = getApplicantExportJob(requesterId, String(req.params.jobId));
+    if (!job) {
+      return res.status(404).json({ error: "export_not_found" });
+    }
+    res.setHeader("Content-Type", "application/json");
+    res.setHeader(
+      "Content-Disposition",
+      `attachment; filename="applicant-data-${job.jobId}.json"`,
+    );
+    return res.json(job.payload);
+  } catch (error) {
+    const status = (error as { statusCode?: number }).statusCode ?? 500;
+    return res.status(status).json({ error: "export_download_failed" });
+  }
+});

@@ -76,6 +76,7 @@ import { adminLatencyRouter } from "./routes/adminLatency.js";
 import { adminDeadLetterRouter } from "./routes/adminDeadLetter.js";
 import { adminExportJobsRouter } from "./routes/adminExportJobs.js";
 import { adminReapplicationCooldownRouter } from "./routes/adminReapplicationCooldown.js";
+import { adminIdempotencyRouter } from "./routes/adminIdempotency.js";
 import { errorHandler } from "./middleware/errorHandler.js";
 import { errorCatalogRouter } from "./routes/errorCatalog.js";
 import { sessionsRouter } from "./routes/sessions.js";
@@ -389,6 +390,7 @@ app.use("/api/admin", authMiddleware, readYourWritesMiddleware, requireBoundDevi
 app.use("/api/admin", authMiddleware, readYourWritesMiddleware, requireBoundDevice(), sanctionsAdminRouter);
 app.use("/api/admin", authMiddleware, readYourWritesMiddleware, requireBoundDevice(), adminExportJobsRouter);
 app.use("/api/admin", authMiddleware, readYourWritesMiddleware, requireBoundDevice(), adminReapplicationCooldownRouter);
+app.use("/api/admin", authMiddleware, readYourWritesMiddleware, requireBoundDevice(), adminIdempotencyRouter);
 app.use("/api/admin", adminAuthRouter);
 // Bare (no outer authMiddleware): impersonation/start and /end authenticate
 // via the admin's own token through requireAdmin regardless of whether an

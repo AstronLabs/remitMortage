@@ -48,7 +48,7 @@ fn min_commitment_ledgers(env: &Env) -> u32 {
         .unwrap_or(0)
 }
 
-fn fee_bps(env: &Env) -> u32 {
+pub(crate) fn fee_bps(env: &Env) -> u32 {
     env.storage()
         .instance()
         .get(&EarlyExitKey::EarlyExitFeeBps)
@@ -98,7 +98,7 @@ pub(crate) fn record_deposit(env: &Env, investor: &Address, amount: i128) {
 /// The part of withdrawing `amount` out of a `deposited` position that must
 /// come from immature lots, once the matured part has been used up.
 pub(crate) fn early_portion(env: &Env, investor: &Address, deposited: i128, amount: i128) -> i128 {
-    let mut immature: i128 = 0;
+    let mut immature: i128 = crate::term_yield::immature_amount(env, investor);
     for lot in immature_lots(env, investor).iter() {
         immature = immature.saturating_add(lot.amount);
     }
@@ -117,25 +117,80 @@ pub(crate) fn fee_for(env: &Env, early: i128) -> i128 {
 }
 
 /// Removes `early` from the investor's immature lots, newest first, so the
-/// lots that remain are the ones closest to maturity.
+/// lots that remain are the ones closest to maturity. Term deposits (#1174)
+/// sit alongside the plain lots and the latest-maturing lot goes first; their
+/// bonus is banked before they shrink.
 pub(crate) fn consume(env: &Env, investor: &Address, early: i128) {
-    let lots = immature_lots(env, investor);
+    crate::term_yield::settle(env, investor);
+    let mut plain = immature_lots(env, investor);
+    let mut term = crate::term_yield::load_lots(env, investor);
+
+    if term.is_empty() {
+        let mut left = early;
+        let mut kept: Vec<CommitmentLot> = Vec::new(env);
+        let mut i = plain.len();
+        while i > 0 {
+            i -= 1;
+            let mut lot = plain.get(i).unwrap();
+            if left > 0 {
+                let take = left.min(lot.amount);
+                lot.amount -= take;
+                left -= take;
+            }
+            if lot.amount > 0 {
+                kept.push_front(lot);
+            }
+        }
+        store_lots(env, investor, &kept);
+        return;
+    }
+
     let mut left = early;
-    let mut kept: Vec<CommitmentLot> = Vec::new(env);
-    let mut i = lots.len();
-    while i > 0 {
-        i -= 1;
-        let mut lot = lots.get(i).unwrap();
-        if left > 0 {
+    while left > 0 {
+        // (is_term, index, matures_ledger) of the latest-maturing lot with funds.
+        let mut best: Option<(bool, u32, u32)> = None;
+        for i in 0..plain.len() {
+            let lot = plain.get(i).unwrap();
+            if lot.amount > 0 && best.map_or(true, |(_, _, m)| lot.matures_ledger >= m) {
+                best = Some((false, i, lot.matures_ledger));
+            }
+        }
+        for i in 0..term.len() {
+            let lot = term.get(i).unwrap();
+            if lot.amount > 0 && best.map_or(true, |(_, _, m)| lot.matures_ledger > m) {
+                best = Some((true, i, lot.matures_ledger));
+            }
+        }
+        let Some((is_term, i, _)) = best else { break };
+        if is_term {
+            let mut lot = term.get(i).unwrap();
             let take = left.min(lot.amount);
             lot.amount -= take;
             left -= take;
-        }
-        if lot.amount > 0 {
-            kept.push_front(lot);
+            term.set(i, lot);
+        } else {
+            let mut lot = plain.get(i).unwrap();
+            let take = left.min(lot.amount);
+            lot.amount -= take;
+            left -= take;
+            plain.set(i, lot);
         }
     }
-    store_lots(env, investor, &kept);
+
+    let mut kept_plain: Vec<CommitmentLot> = Vec::new(env);
+    for lot in plain.iter() {
+        if lot.amount > 0 {
+            kept_plain.push_back(lot);
+        }
+    }
+    let mut kept_term = Vec::new(env);
+    for lot in term.iter() {
+        if lot.amount > 0 {
+            kept_term.push_back(lot);
+        }
+    }
+    store_lots(env, investor, &kept_plain);
+    crate::term_yield::store_lots(env, investor, &kept_term);
 }
 
 /// Adds a charged fee to the running total and emits an event.
