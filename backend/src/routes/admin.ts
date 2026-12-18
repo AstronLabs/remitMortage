@@ -61,6 +61,12 @@ import {
   ServicingTransferError,
 } from "../services/loanServicing.js";
 import { getLoanServicerScorecard, getServicerPerformanceSummary } from "../services/servicerScorecard.js";
+import {
+  getServicerChecklist,
+  REQUIRED_ONBOARDING_STEPS,
+  updateServicerChecklistStep,
+  type OnboardingStep,
+} from "../services/servicerOnboarding.js";
 import { listAutoRejectionRules, createAutoRejectionRule, updateAutoRejectionRule } from "../services/autoRejectionRuleStore.js";
 import {
   getWebhookLatencyReport,
@@ -735,6 +741,24 @@ adminRouter.get("/servicers/:servicer/scorecard", requireAdmin, async (req: Auth
     logger.error("Servicer performance summary error", { error });
     return res.status(500).json({ error: "failed_to_load_servicer_summary" });
   }
+});
+
+adminRouter.get("/servicers/:servicer/onboarding-checklist", requireAdmin, (req: AuthenticatedRequest, res: Response) => {
+  return res.json(getServicerChecklist(String(req.params.servicer)));
+});
+
+adminRouter.patch("/servicers/:servicer/onboarding-checklist", requireAdmin, (req: AuthenticatedRequest, res: Response) => {
+  const { step, completed } = req.body as { step?: string; completed?: boolean };
+  if (!step || !REQUIRED_ONBOARDING_STEPS.includes(step as OnboardingStep) || typeof completed !== "boolean") {
+    return res.status(400).json({ error: "invalid_onboarding_step" });
+  }
+  const checklist = updateServicerChecklistStep(
+    String(req.params.servicer),
+    step as OnboardingStep,
+    completed,
+    req.user?.id ?? "admin",
+  );
+  return res.json(checklist);
 });
 
 // ── Auto-rejection rules (configurable without redeploy) ─────────────────

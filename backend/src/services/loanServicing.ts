@@ -13,6 +13,7 @@
 
 import { StrKey } from "@stellar/stellar-sdk";
 import { prisma, createInAppNotification } from "./db.js";
+import { isServicerOnboardingComplete } from "./servicerOnboarding.js";
 import { logAudit } from "./audit.js";
 import logger from "../utils/logger.js";
 
@@ -96,6 +97,13 @@ export async function initiateServicingTransfer(input: InitiateServicingTransfer
   }
   if (loan.servicer === toServicer) {
     throw new ServicingTransferError("same_servicer", "Loan is already serviced by toServicer", 409);
+  }
+  if (!isServicerOnboardingComplete(toServicer)) {
+    throw new ServicingTransferError(
+      "servicer_onboarding_incomplete",
+      "Target servicer has not completed all required onboarding checklist steps",
+      409
+    );
   }
 
   const pending = await prisma.loanServicingTransfer.findFirst({
