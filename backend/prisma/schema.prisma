@@ -280,6 +280,10 @@ model Applicant {
   /// #1202), e.g. extra time or always speaking to a person. Encrypted at
   /// rest. Shown to staff only and never read by scoring or underwriting.
   accessibilityPreference   String?
+  /// Language the applicant wants communications in (issue #1179): one of the
+  /// codes in services/languageDetection SUPPORTED_LANGUAGES. Null means no
+  /// preference was set, and communications use DEFAULT_LANGUAGE ("en").
+  preferredLanguage         String?
   createdAt          DateTime           @default(now())
   updatedAt          DateTime           @updatedAt
   verificationResults VerificationResult[]
@@ -660,6 +664,14 @@ model LoanServicingTransfer {
   /// was initiated (issue #1099) — the dividing line a servicer scorecard
   /// uses to separate pre- and post-transfer delinquency on this loan.
   missedPaymentsAtTransfer Int?
+
+  /// What changes for the borrower's payment method under the new servicer
+  /// (issue #1180), e.g. new remittance details. Null means nothing changes.
+  paymentMethodChange String?
+
+  /// When the pre-effective-date reminder went out; null until it does, so
+  /// the reminder is sent at most once per transfer.
+  reminderSentAt DateTime?
 
   @@index([loanApplicationId, createdAt])
   // Backs the job that applies due transfers: WHERE status = 'SCHEDULED' AND effectiveDate <= now()

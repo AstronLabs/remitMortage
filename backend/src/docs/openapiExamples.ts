@@ -317,6 +317,20 @@ export const OPERATION_EXAMPLES: Readonly<Record<string, OperationExamples>> = {
       404: { error: "applicant_not_found" },
     },
   },
+  "GET /api/user/language-preference": {
+    responses: {
+      200: { preferredLanguage: "es", effectiveLanguage: "es", supported: ["en", "es", "fr", "pt"] },
+      404: { error: "applicant_not_found" },
+    },
+  },
+  "PUT /api/user/language-preference": {
+    request: { preferredLanguage: "es" },
+    responses: {
+      200: { preferredLanguage: "es", effectiveLanguage: "es", supported: ["en", "es", "fr", "pt"] },
+      400: { error: "invalid_preferred_language", message: "preferredLanguage must be one of: en, es, fr, pt" },
+      404: { error: "applicant_not_found" },
+    },
+  },
   "GET /api/admin/reapplication-cooldown": {
     responses: { 200: { cooldownDays: 30, maxCooldownDays: 365 } },
   },

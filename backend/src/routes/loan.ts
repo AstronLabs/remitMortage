@@ -103,6 +103,14 @@ import type { AuthenticatedRequest } from "../middleware/auth.js";
 import { countryForBorrower, paymentCutoff } from "../services/businessCalendar.js";
 import { checkReapplicationCooldown } from "../services/reapplicationCooldown.js";
 import {
+  MAX_OFFER_SCENARIOS,
+  OfferScenarioError,
+  parseScenario,
+  parseScenarioList,
+  quoteScenario,
+  quoteScenarios,
+} from "../services/loanOffer.js";
+import {
   decodeCursor,
   parsePageQuery,
   InvalidPaginationError,
@@ -171,6 +179,108 @@ function missingExpectedVersionResponse(res: Response) {
       "expectedVersion is required: send the version of the application you reviewed (integer >= 1) so concurrent decisions cannot overwrite each other.",
   });
 }
+
+// ── Offer scenarios (issue #1176) ───────────────────────────────────────────
+
+/**
+ * @openapi
+ * /api/loan/offers/scenario:
+ *   post:
+ *     summary: Compute one loan offer for a property price, down payment and term
+ *     description: >-
+ *       Priced at the authenticated applicant's rate from the current rate
+ *       sheet. This is exactly what each entry of /api/loan/offers/scenarios
+ *       returns for the same inputs.
+ *     tags:
+ *       - Loan
+ *     security:
+ *       - BearerAuth: []
+ *     requestBody:
+ *       required: true
+ *       content:
+ *         application/json:
+ *           schema:
+ *             type: object
+ *             required: [propertyPrice, downPayment, termMonths]
+ *             properties:
+ *               propertyPrice: { type: number }
+ *               downPayment: { type: number }
+ *               termMonths: { type: integer, minimum: 1, maximum: 480 }
+ *     responses:
+ *       200:
+ *         description: "`{ offer }`"
+ *       400:
+ *         description: Invalid scenario.
+ * /api/loan/offers/scenarios:
+ *   post:
+ *     summary: Compute several loan offers in one request for side-by-side comparison
+ *     description: >-
+ *       Accepts up to 10 scenarios and returns one offer per scenario, in
+ *       request order. Every offer is identical to what the single-scenario
+ *       endpoint returns for the same inputs. More than 10 scenarios is
+ *       rejected with 400 `too_many_scenarios`.
+ *     tags:
+ *       - Loan
+ *     security:
+ *       - BearerAuth: []
+ *     requestBody:
+ *       required: true
+ *       content:
+ *         application/json:
+ *           schema:
+ *             type: object
+ *             required: [scenarios]
+ *             properties:
+ *               scenarios:
+ *                 type: array
+ *                 minItems: 1
+ *                 maxItems: 10
+ *                 items:
+ *                   type: object
+ *                   required: [propertyPrice, downPayment, termMonths]
+ *                   properties:
+ *                     propertyPrice: { type: number }
+ *                     downPayment: { type: number }
+ *                     termMonths: { type: integer, minimum: 1, maximum: 480 }
+ *     responses:
+ *       200:
+ *         description: "`{ offers }`, one per scenario in request order."
+ *       400:
+ *         description: Invalid scenario, empty list, or more scenarios than the cap.
+ */
+function offerError(res: Response, err: unknown) {
+  if (err instanceof OfferScenarioError) {
+    return res.status(err.httpStatus).json({
+      error: err.code,
+      message: err.message,
+      ...(err.code === "too_many_scenarios" ? { maxScenarios: MAX_OFFER_SCENARIOS } : {}),
+    });
+  }
+  logger.error("Loan offer scenario error", { err });
+  return res.status(500).json({ error: "failed_to_compute_offer" });
+}
+
+loanRouter.post("/offers/scenario", async (req, res) => {
+  const walletAddress = (req as AuthenticatedRequest).user?.walletAddress;
+  if (!walletAddress) return res.status(401).json({ error: "unauthorized" });
+  try {
+    const offer = await quoteScenario(walletAddress, parseScenario(req.body));
+    return res.json({ offer });
+  } catch (err) {
+    return offerError(res, err);
+  }
+});
+
+loanRouter.post("/offers/scenarios", async (req, res) => {
+  const walletAddress = (req as AuthenticatedRequest).user?.walletAddress;
+  if (!walletAddress) return res.status(401).json({ error: "unauthorized" });
+  try {
+    const offers = await quoteScenarios(walletAddress, parseScenarioList(req.body?.scenarios));
+    return res.json({ offers });
+  } catch (err) {
+    return offerError(res, err);
+  }
+});
 
 // POST /api/loan/apply
 loanRouter.post("/apply", requireRpcAvailable(), idempotencyMiddleware, validatePositiveNumber("amount"), async (req, res) => {
@@ -524,7 +634,9 @@ loanRouter.post("/:id/approve", requireRpcAvailable(), idempotencyMiddleware, as
           template: "loan_status_update",
           loanId: id,
           status: "Approved",
-        })
+        }),
+        0,
+        app.borrowerAddress
       );
 
       await queueNotification(
@@ -801,7 +913,9 @@ loanRouter.post("/:id/trigger-payment-due", async (req, res) => {
         template: "repayment_reminder",
         amount: targetAmount,
         dueDate: targetDueDate,
-      })
+      }),
+      0,
+      app.borrowerAddress
     );
 
     const webhookNotif = await queueNotification(

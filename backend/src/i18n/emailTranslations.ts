@@ -64,6 +64,14 @@ export interface EmailTranslationCatalogue {
   guarantor_missed_payment_body: string; // {{missed}}, {{max}}, {{fee}}
   guarantor_liability_subject: string;
   guarantor_liability_body: string;     // {{loanId}}
+
+  // ── Servicing transfer notices (issue #1180) ──────────────────────────────
+  servicing_transfer_title: string;
+  servicing_transfer_body: string;              // {{date}}, {{servicer}}, {{loanId}}, {{contact}}, {{principal}}, {{rate}}
+  servicing_transfer_payment_unchanged: string;
+  servicing_transfer_payment_changed: string;   // {{details}}
+  servicing_transfer_reminder_title: string;
+  servicing_transfer_reminder_body: string;     // {{date}}, {{servicer}}, {{loanId}}, {{contact}}
 }
 
 type TranslationMap = Record<SupportedLocale, EmailTranslationCatalogue>;
@@ -107,6 +115,13 @@ export const emailTranslations: TranslationMap = {
     guarantor_missed_payment_body: "Notice: A loan you co-signed has a missed payment (missed {{missed}} of {{max}}). A late fee of ${{fee}} has been applied to the borrower's account.",
     guarantor_liability_subject: "GUARANTOR LIABILITY INVOKED",
     guarantor_liability_body: "GUARANTOR LIABILITY INVOKED: The primary borrower on loan {{loanId}} has defaulted. As the co-signer/guarantor you are now liable for the outstanding debt. Please contact support immediately to arrange repayment.",
+
+    servicing_transfer_title: "Your loan servicer is changing",
+    servicing_transfer_body: "From {{date}}, {{servicer}} will service your loan {{loanId}}. Contact: {{contact}}. Your loan terms do not change (principal {{principal}}, interest rate {{rate}}%).",
+    servicing_transfer_payment_unchanged: "Your payment method does not change.",
+    servicing_transfer_payment_changed: "Payment method change: {{details}}",
+    servicing_transfer_reminder_title: "Reminder: your loan servicer changes soon",
+    servicing_transfer_reminder_body: "On {{date}}, {{servicer}} will take over servicing of your loan {{loanId}}. Contact: {{contact}}.",
   },
 
   // ── Spanish ───────────────────────────────────────────────────────────────
@@ -147,6 +162,13 @@ export const emailTranslations: TranslationMap = {
     guarantor_missed_payment_body: "Aviso: Un préstamo que co-firmó tiene un pago perdido (perdido {{missed}} de {{max}}). Se ha aplicado un cargo por mora de ${{fee}} a la cuenta del prestatario.",
     guarantor_liability_subject: "RESPONSABILIDAD DEL GARANTE INVOCADA",
     guarantor_liability_body: "RESPONSABILIDAD DEL GARANTE INVOCADA: El prestatario principal del préstamo {{loanId}} ha incurrido en incumplimiento. Como co-firmante/garante, ahora es responsable de la deuda pendiente. Por favor contacte al soporte de inmediato para acordar el reembolso.",
+
+    servicing_transfer_title: "El administrador de su préstamo está cambiando",
+    servicing_transfer_body: "A partir del {{date}}, {{servicer}} administrará su préstamo {{loanId}}. Contacto: {{contact}}. Los términos de su préstamo no cambian (principal {{principal}}, tasa de interés {{rate}}%).",
+    servicing_transfer_payment_unchanged: "Su método de pago no cambia.",
+    servicing_transfer_payment_changed: "Cambio en el método de pago: {{details}}",
+    servicing_transfer_reminder_title: "Recordatorio: el administrador de su préstamo cambia pronto",
+    servicing_transfer_reminder_body: "El {{date}}, {{servicer}} asumirá la administración de su préstamo {{loanId}}. Contacto: {{contact}}.",
   },
 
   // ── Portuguese ────────────────────────────────────────────────────────────
@@ -187,6 +209,13 @@ export const emailTranslations: TranslationMap = {
     guarantor_missed_payment_body: "Aviso: Um empréstimo que você co-assinou tem um pagamento perdido (perdido {{missed}} de {{max}}). Uma multa de ${{fee}} foi aplicada à conta do mutuário.",
     guarantor_liability_subject: "RESPONSABILIDADE DO FIADOR INVOCADA",
     guarantor_liability_body: "RESPONSABILIDADE DO FIADOR INVOCADA: O mutuário principal do empréstimo {{loanId}} entrou em inadimplência. Como co-signatário/fiador, você agora é responsável pela dívida pendente. Por favor entre em contato com o suporte imediatamente para combinar o reembolso.",
+
+    servicing_transfer_title: "O administrador do seu empréstimo está mudando",
+    servicing_transfer_body: "A partir de {{date}}, {{servicer}} administrará o seu empréstimo {{loanId}}. Contato: {{contact}}. Os termos do seu empréstimo não mudam (principal {{principal}}, taxa de juros {{rate}}%).",
+    servicing_transfer_payment_unchanged: "O seu método de pagamento não muda.",
+    servicing_transfer_payment_changed: "Alteração no método de pagamento: {{details}}",
+    servicing_transfer_reminder_title: "Lembrete: o administrador do seu empréstimo muda em breve",
+    servicing_transfer_reminder_body: "Em {{date}}, {{servicer}} assumirá a administração do seu empréstimo {{loanId}}. Contato: {{contact}}.",
   },
 
   // ── French ────────────────────────────────────────────────────────────────
@@ -227,6 +256,13 @@ export const emailTranslations: TranslationMap = {
     guarantor_missed_payment_body: "Avis: Un prêt que vous avez co-signé a un paiement manqué (manqué {{missed}} sur {{max}}). Des frais de retard de ${{fee}} ont été appliqués au compte de l'emprunteur.",
     guarantor_liability_subject: "RESPONSABILITÉ DU GARANT INVOQUÉE",
     guarantor_liability_body: "RESPONSABILITÉ DU GARANT INVOQUÉE: L'emprunteur principal du prêt {{loanId}} est en défaut. En tant que co-signataire/garant, vous êtes maintenant responsable de la dette en cours. Veuillez contacter le support immédiatement pour organiser le remboursement.",
+
+    servicing_transfer_title: "Le gestionnaire de votre prêt change",
+    servicing_transfer_body: "À partir du {{date}}, {{servicer}} gérera votre prêt {{loanId}}. Contact : {{contact}}. Les conditions de votre prêt ne changent pas (capital {{principal}}, taux d'intérêt {{rate}}%).",
+    servicing_transfer_payment_unchanged: "Votre mode de paiement ne change pas.",
+    servicing_transfer_payment_changed: "Changement du mode de paiement : {{details}}",
+    servicing_transfer_reminder_title: "Rappel : le gestionnaire de votre prêt change bientôt",
+    servicing_transfer_reminder_body: "Le {{date}}, {{servicer}} reprendra la gestion de votre prêt {{loanId}}. Contact : {{contact}}.",
   },
 
   // ── Chinese (Simplified) ──────────────────────────────────────────────────
@@ -267,5 +303,12 @@ export const emailTranslations: TranslationMap = {
     guarantor_missed_payment_body: "通知：您联署的贷款有一次未还款记录（共{{max}}次中已错过{{missed}}次）。借款人账户已被收取${{fee}}滞纳金。",
     guarantor_liability_subject: "担保人责任已触发",
     guarantor_liability_body: "担保人责任已触发：贷款{{loanId}}的主要借款人已违约。作为联署人/担保人，您现在对未偿债务负有责任。请立即联系客服安排还款。",
+
+    servicing_transfer_title: "您的贷款服务机构即将变更",
+    servicing_transfer_body: "自{{date}}起，{{servicer}}将负责服务您的贷款{{loanId}}。联系方式：{{contact}}。您的贷款条款不变（本金{{principal}}，利率{{rate}}%）。",
+    servicing_transfer_payment_unchanged: "您的付款方式不变。",
+    servicing_transfer_payment_changed: "付款方式变更：{{details}}",
+    servicing_transfer_reminder_title: "提醒：您的贷款服务机构即将变更",
+    servicing_transfer_reminder_body: "{{date}}，{{servicer}}将接管您的贷款{{loanId}}的服务。联系方式：{{contact}}。",
   },
 };

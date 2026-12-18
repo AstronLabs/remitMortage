@@ -25,7 +25,7 @@ import { runTableBloatMonitorJob } from "./tableBloatMonitor.js";
 import { runUnusedIndexAuditJob } from "./unusedIndexAudit.js";
 import { runQueryKillerJob } from "./queryKiller.js";
 import { runFourEyesApprovalExpiryJob } from "./fourEyesApprovalExpiry.js";
-import { applyDueServicingTransfers } from "../services/loanServicing.js";
+import { applyDueServicingTransfers, sendServicingTransferReminders } from "../services/loanServicing.js";
 import { prisma } from "../services/db.js";
 import { createPrismaSlowQueryStore } from "../services/slowQueryLog.js";
 import { runDataQualityAuditJob } from "./dataQualityAudit.js";
@@ -244,11 +244,13 @@ export function startScheduler() {
     }
   }), { timezone: "UTC" });
 
-  // Every 15 minutes: apply loan servicing transfers whose effective date has passed
+  // Every 15 minutes: apply loan servicing transfers whose effective date has passed,
+  // then remind borrowers of transfers about to take effect
   const servicingSchedule = process.env.LOAN_SERVICING_TRANSFER_CRON_SCHEDULE || "*/15 * * * *";
   servicingTransferTask = cron.schedule(servicingSchedule, scheduledJob("servicing-transfer", async () => {
     try {
       await applyDueServicingTransfers();
+      await sendServicingTransferReminders();
     } catch (error) {
       logger.error("[Scheduler] Loan servicing transfer job failed", { error });
     }
