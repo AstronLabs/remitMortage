@@ -41,6 +41,9 @@ mod test_credit_line;
 mod test_withdrawal_queue;
 
 #[cfg(test)]
+mod test_fee_schedule_versioning;
+
+#[cfg(test)]
 mod test_dependency_version_check;
 
 #[cfg(test)]
@@ -187,7 +190,7 @@ pub use crate::errors::{
 use crate::events::{emit_event, emit_event_with_legacy};
 pub use crate::types::{
     AdminActionInfo, BatchDisburseItem, BatchRepayItem, BorrowRateCurve, CreditLine,
-    DailyRepaymentWindow, DataKey, DepositGraceLot, EarlyRepaymentFeeSchedule, FeatureKey,
+    DailyRepaymentWindow, DataKey, DepositGraceLot, EarlyRepaymentFeeSchedule, FeatureKey, FeeSchedule,
     HalvingInfo, InvestorLockupPosition, InvestorRecord, LoanAssumptionRequest,
     LoanClosingStatement, LoanCollateralRecord, LoanIntroConfig, LoanOriginTerms, LoanPhase,
     LoanPortabilitySnapshot, LoanRecord, LoanStatus, LoanSummary, LoanSummaryPage, LockupTier,
@@ -195,7 +198,7 @@ pub use crate::types::{
     PendingHaircutChange, PendingRateCurveChange,
     PendingUpgradeRecord, PendingWindDown, PoolConfig, PoolExtKey, PoolHealth, ProofOfReserves,
     QueuedWithdrawal, RepaymentAssetRecord, RepaymentSchedule, RestructureProposal, RiskTier,
-    ScheduleView, Tranche, TrancheInfo, VersionRange, WindDownStatus, YieldMode, YieldPayout,
+    ScheduleView, Tranche, TrancheInfo, VersionRange, VoteWeightDecay, WindDownStatus, YieldMode, YieldPayout,
 };
 use soroban_sdk::xdr::ToXdr;
 use soroban_sdk::{
@@ -761,11 +764,17 @@ impl LendingPoolContract {
     /// `interest` — the remainder is computed by subtraction rather than a
     /// second division, so rounding can never strand a stroop between them.
     fn split_protocol_fee(config: &PoolConfig, interest: i128) -> (i128, i128) {
-        if interest <= 0 || config.fee_switch_bps == 0 {
+        Self::split_protocol_fee_bps(config.fee_switch_bps, interest)
+    }
+
+    /// `split_protocol_fee` for an explicit fee-switch rate, so a loan can be
+    /// charged at the rate of its own fee schedule rather than the live config.
+    fn split_protocol_fee_bps(fee_switch_bps: u32, interest: i128) -> (i128, i128) {
+        if interest <= 0 || fee_switch_bps == 0 {
             return (0, interest.max(0));
         }
         let fee = round_up_div(
-            interest * config.fee_switch_bps as i128,
+            interest * fee_switch_bps as i128,
             BPS_SCALE as i128,
         );
         (fee, interest - fee)
@@ -777,16 +786,93 @@ impl LendingPoolContract {
         config: &PoolConfig,
         principal: i128,
     ) -> Result<(i128, i128), PoolError> {
-        if config.origination_fee_bps > MAX_ORIGINATION_FEE_BPS {
+        Self::calculate_origination_fee_bps(config.origination_fee_bps, principal)
+    }
+
+    /// `calculate_origination_fee` for an explicit rate, so a loan can be
+    /// charged at the rate of its own fee schedule rather than the live config.
+    fn calculate_origination_fee_bps(
+        origination_fee_bps: u32,
+        principal: i128,
+    ) -> Result<(i128, i128), PoolError> {
+        if origination_fee_bps > MAX_ORIGINATION_FEE_BPS {
             return Err(PoolError::FeeTooHigh);
         }
         let fee = round_up_div(
             principal
-                .checked_mul(config.origination_fee_bps as i128)
+                .checked_mul(origination_fee_bps as i128)
                 .ok_or(PoolError::InvalidAmount)?,
             BPS_SCALE as i128,
         );
         Ok((fee, principal - fee))
+    }
+
+    // ── Fee Schedule Versioning ─────────────────────────────────────────
+
+    /// The fee schedule `config` currently describes, stamped as `version`.
+    fn config_fee_schedule(config: &PoolConfig, version: u32, effective_ledger: u32) -> FeeSchedule {
+        FeeSchedule {
+            version,
+            origination_fee_bps: config.origination_fee_bps,
+            application_fee_bps: config.application_fee_bps,
+            fee_switch_bps: config.fee_switch_bps,
+            effective_ledger,
+        }
+    }
+
+    fn current_fee_schedule_version(env: &Env) -> u32 {
+        env.storage()
+            .persistent()
+            .get(&PoolExtKey::CurrentFeeScheduleVersion)
+            .unwrap_or(0u32)
+    }
+
+    fn read_fee_schedule_version(env: &Env, version: u32) -> Option<FeeSchedule> {
+        env.storage()
+            .persistent()
+            .get(&PoolExtKey::FeeScheduleVersion(version))
+    }
+
+    /// Records a fee change as a new schedule version. Until the first
+    /// change, version `0` is simply whatever the config says, so it is
+    /// persisted here, from the pre-change config, the first time it is
+    /// superseded. Nothing is recorded if no fee rate actually changed.
+    fn record_fee_schedule_change(env: &Env, old: &PoolConfig, new: &PoolConfig) {
+        if old.origination_fee_bps == new.origination_fee_bps
+            && old.application_fee_bps == new.application_fee_bps
+            && old.fee_switch_bps == new.fee_switch_bps
+        {
+            return;
+        }
+        let current = Self::current_fee_schedule_version(env);
+        if Self::read_fee_schedule_version(env, current).is_none() {
+            env.storage().persistent().set(
+                &PoolExtKey::FeeScheduleVersion(current),
+                &Self::config_fee_schedule(old, current, 0),
+            );
+        }
+        let next = current + 1;
+        env.storage().persistent().set(
+            &PoolExtKey::FeeScheduleVersion(next),
+            &Self::config_fee_schedule(new, next, env.ledger().sequence()),
+        );
+        env.storage()
+            .persistent()
+            .set(&PoolExtKey::CurrentFeeScheduleVersion, &next);
+    }
+
+    /// The fee schedule a loan was originated under. Fee calculations for an
+    /// existing loan must always go through this, never the live config.
+    /// A loan from before versioning has no latched version and resolves to
+    /// version `0`, the schedule in force before any recorded change.
+    fn loan_fee_schedule(env: &Env, config: &PoolConfig, loan_id: &BytesN<32>) -> FeeSchedule {
+        let version: u32 = env
+            .storage()
+            .persistent()
+            .get(&PoolExtKey::LoanFeeScheduleVersion(loan_id.clone()))
+            .unwrap_or(0u32);
+        Self::read_fee_schedule_version(env, version)
+            .unwrap_or_else(|| Self::config_fee_schedule(config, version, 0))
     }
 
     // ── Application Fee Escrow Helpers ───────────────────────────────────
@@ -3563,6 +3649,12 @@ impl LendingPoolContract {
             &PoolExtKey::LoanEarlyFeeSchedule(loan_id.clone()),
             &Self::read_early_fee_schedule(env),
         );
+        // Likewise the fee schedule version: every fee on this loan resolves
+        // against it, whatever the admin changes afterwards.
+        env.storage().persistent().set(
+            &PoolExtKey::LoanFeeScheduleVersion(loan_id.clone()),
+            &Self::current_fee_schedule_version(env),
+        );
         Self::append_loan_index(env, &loan_id);
         env.storage().persistent().set(
             &FeatureKey::LoanOriginTerms(loan_id.clone()),
@@ -4728,8 +4820,10 @@ impl LendingPoolContract {
 
             // Calculate the configurable origination fee from the gross amount.
             // Loan accounting remains gross; only token transfers use the net.
-            let (origination_fee, net_disbursement) =
-                Self::calculate_origination_fee(&config, amount)?;
+            let (origination_fee, net_disbursement) = Self::calculate_origination_fee_bps(
+                Self::loan_fee_schedule(&env, &config, &loan_id).origination_fee_bps,
+                amount,
+            )?;
 
             // Skim the 5 bps protocol insurance premium off the top. The borrower
             // still owes the full `amount` — the premium is an origination cost
@@ -4970,7 +5064,10 @@ impl LendingPoolContract {
             // Perform disbursement for valid item
             let token = Self::token_client(&env, &config.token);
             let (origination_fee, net_disbursement) =
-                match Self::calculate_origination_fee(&config, item.amount) {
+                match Self::calculate_origination_fee_bps(
+                    Self::loan_fee_schedule(&env, &config, &item.loan_id).origination_fee_bps,
+                    item.amount,
+                ) {
                     Ok(result) => result,
                     Err(_) => {
                         emit_event(&env, 1, (Symbol::new(&env, "batch_skip"), item.loan_id.clone()),
@@ -5675,7 +5772,8 @@ impl LendingPoolContract {
             // waterfall runs, so investors are only ever credited yield the
             // treasury has already been paid out of. At the default 0 this is
             // a no-op and `distributable` is the full effective interest.
-            let (fee, distributable) = Self::split_protocol_fee(&config, effective_interest);
+            let fee_switch_bps = Self::loan_fee_schedule(&env, &config, &loan_id).fee_switch_bps;
+            let (fee, distributable) = Self::split_protocol_fee_bps(fee_switch_bps, effective_interest);
             protocol_fee = fee;
 
             if protocol_fee > 0 {
@@ -5711,7 +5809,7 @@ impl LendingPoolContract {
                         loan_id.clone(),
                         config.treasury_address.clone(),
                         protocol_fee,
-                        config.fee_switch_bps,
+                        fee_switch_bps,
                         loan_seq,
                     ),);
             }
@@ -9247,7 +9345,9 @@ impl LendingPoolContract {
         Self::enforce_multisig_signatures(&env, &validator, &signers);
 
         let previous_bps = config.fee_switch_bps;
+        let old_config = config.clone();
         config.fee_switch_bps = new_bps;
+        Self::record_fee_schedule_change(&env, &old_config, &config);
         env.storage().instance().set(&DataKey::Config, &config);
         env.storage()
             .instance()
@@ -9276,7 +9376,9 @@ impl LendingPoolContract {
         let mut config = Self::read_config(&env)?;
         Self::authorize_admin_action(&env, &config.admin, "set_origination_fee_bps");
         let previous_bps = config.origination_fee_bps;
+        let old_config = config.clone();
         config.origination_fee_bps = new_bps;
+        Self::record_fee_schedule_change(&env, &old_config, &config);
         env.storage().instance().set(&DataKey::Config, &config);
         env.storage()
             .instance()
@@ -9307,7 +9409,9 @@ impl LendingPoolContract {
         let mut config = Self::read_config(&env)?;
         Self::authorize_admin_action(&env, &config.admin, "set_application_fee_bps");
         let previous_bps = config.application_fee_bps;
+        let old_config = config.clone();
         config.application_fee_bps = new_bps;
+        Self::record_fee_schedule_change(&env, &old_config, &config);
         env.storage().instance().set(&DataKey::Config, &config);
         env.storage()
             .instance()
@@ -9315,6 +9419,65 @@ impl LendingPoolContract {
 
         emit_event(&env, 1, (Symbol::new(&env, "app_fee_set"),), (previous_bps, new_bps));
         Ok(())
+    }
+
+    /// Id of the fee schedule version currently in force; new loans are
+    /// originated under it.
+    pub fn get_current_fee_schedule_version(env: Env) -> u32 {
+        Self::current_fee_schedule_version(&env)
+    }
+
+    /// A fee schedule version by id, including superseded ones. `None` only
+    /// for an id that was never in force.
+    pub fn get_fee_schedule_version(env: Env, version: u32) -> Result<Option<FeeSchedule>, PoolError> {
+        if let Some(schedule) = Self::read_fee_schedule_version(&env, version) {
+            return Ok(Some(schedule));
+        }
+        // Version 0 is implicit until the first change supersedes it.
+        if version == 0 && Self::current_fee_schedule_version(&env) == 0 {
+            let config = Self::read_config(&env)?;
+            return Ok(Some(Self::config_fee_schedule(&config, 0, 0)));
+        }
+        Ok(None)
+    }
+
+    /// The fee schedule version `loan_id` was originated under.
+    pub fn get_loan_fee_schedule_version(env: Env, loan_id: BytesN<32>) -> u32 {
+        env.storage()
+            .persistent()
+            .get(&PoolExtKey::LoanFeeScheduleVersion(loan_id))
+            .unwrap_or(0u32)
+    }
+
+    /// The fee schedule `loan_id` was originated under — never the current
+    /// one, unless that is still the one it was originated under.
+    pub fn get_loan_fee_schedule(env: Env, loan_id: BytesN<32>) -> Result<FeeSchedule, PoolError> {
+        let config = Self::read_config(&env)?;
+        Ok(Self::loan_fee_schedule(&env, &config, &loan_id))
+    }
+
+    /// The origination fee that applies to disbursing `amount` of `loan_id`,
+    /// computed from the loan's own fee schedule.
+    pub fn preview_loan_origination_fee(
+        env: Env,
+        loan_id: BytesN<32>,
+        amount: i128,
+    ) -> Result<i128, PoolError> {
+        let config = Self::read_config(&env)?;
+        let schedule = Self::loan_fee_schedule(&env, &config, &loan_id);
+        Ok(Self::calculate_origination_fee_bps(schedule.origination_fee_bps, amount)?.0)
+    }
+
+    /// The protocol fee that would be taken from `interest` repaid on
+    /// `loan_id`, computed from the loan's own fee schedule.
+    pub fn preview_loan_protocol_fee(
+        env: Env,
+        loan_id: BytesN<32>,
+        interest: i128,
+    ) -> Result<i128, PoolError> {
+        let config = Self::read_config(&env)?;
+        let schedule = Self::loan_fee_schedule(&env, &config, &loan_id);
+        Ok(Self::split_protocol_fee_bps(schedule.fee_switch_bps, interest).0)
     }
 
     /// Returns the current loan application fee in basis points. `0` means

@@ -875,6 +875,18 @@ pub enum PoolExtKey {
     /// Set once the pool has been permanently retired; blocks new deposits
     /// and originations.
     PoolRetired,
+    /// Admin-configured decay schedule for investors' governance vote
+    /// weight. Absent means decay is disabled and every position votes at
+    /// full weight.
+    VoteWeightDecay,
+    /// Id of the fee schedule version currently in force. Absent means `0`.
+    CurrentFeeScheduleVersion,
+    /// A fee schedule version, keyed by its id. Versions are never removed,
+    /// so a superseded schedule stays retrievable.
+    FeeScheduleVersion(u32),
+    /// The fee schedule version a loan was originated under, latched when the
+    /// loan is requested. Absent (loans from before versioning) means `0`.
+    LoanFeeScheduleVersion(BytesN<32>),
 }
 
 /// Borrower risk tier, derived from the anchored verification score. Lower
@@ -1069,6 +1081,24 @@ pub struct QueuedWithdrawal {
 pub struct VersionRange {
     pub min: u32,
     pub max: u32,
+}
+
+/// One version of the pool's fee schedule: the three admin-set fee rates that
+/// are charged on a loan. A loan keeps the version in force when it was
+/// originated for life, so later changes only reach new loans.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct FeeSchedule {
+    /// This schedule's version id.
+    pub version: u32,
+    /// Origination fee, in basis points of each disbursement.
+    pub origination_fee_bps: u32,
+    /// Application fee, in basis points of the requested principal.
+    pub application_fee_bps: u32,
+    /// Protocol fee switch, in basis points of loan interest.
+    pub fee_switch_bps: u32,
+    /// Ledger at which this version took effect (`0` for the initial one).
+    pub effective_ledger: u32,
 }
 
 /// Terms a loan was originated with, latched at creation and never changed
