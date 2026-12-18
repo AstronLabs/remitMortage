@@ -67,6 +67,7 @@ import {
   updateServicerChecklistStep,
   type OnboardingStep,
 } from "../services/servicerOnboarding.js";
+import { listRateLimitBypasses } from "../services/rateLimitBypassAudit.js";
 import { listAutoRejectionRules, createAutoRejectionRule, updateAutoRejectionRule } from "../services/autoRejectionRuleStore.js";
 import {
   getWebhookLatencyReport,
@@ -759,6 +760,10 @@ adminRouter.patch("/servicers/:servicer/onboarding-checklist", requireAdmin, (re
     req.user?.id ?? "admin",
   );
   return res.json(checklist);
+});
+
+adminRouter.get("/rate-limit-bypasses", requireAdmin, (_req: AuthenticatedRequest, res: Response) => {
+  return res.json({ bypasses: listRateLimitBypasses() });
 });
 
 // ── Auto-rejection rules (configurable without redeploy) ─────────────────
