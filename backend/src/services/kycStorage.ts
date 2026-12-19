@@ -4,7 +4,8 @@
 import { promises as fs } from "fs";
 import path from "path";
 import crypto from "crypto";
-import { EnvelopeEncryptedPayload } from "./kmsEncryption.js";
+import { decryptBuffer, encryptBuffer, type EnvelopeEncryptedPayload } from "./kmsEncryption.js";
+import type { OcrAssessment } from "./ocrService.js";
 
 export interface KycDocumentRecord {
   documentId: string;
@@ -19,6 +20,8 @@ export interface KycDocumentRecord {
   mimeType: string;
   uploadedAt: string;
   envelope: EnvelopeEncryptedPayload;
+  /** Sealed separately so the review queue never needs the original document. */
+  ocrAssessment?: EnvelopeEncryptedPayload;
 }
 
 export type KycDocumentStatus = "Uploaded" | "Under Review" | "Accepted" | "Rejected";
@@ -70,7 +73,8 @@ export async function storeEncryptedDocument(
   documentType: string,
   originalName: string,
   mimeType: string,
-  envelope: EnvelopeEncryptedPayload
+  envelope: EnvelopeEncryptedPayload,
+  assessment?: OcrAssessment
 ): Promise<KycDocumentRecord> {
   await ensureStorageDir();
   const cap = Number(process.env.KYC_RESUBMISSION_CAP ?? 3);
@@ -83,7 +87,7 @@ export async function storeEncryptedDocument(
     if (doc.status === "Accepted") break;
     if (doc.status === "Rejected") rejected++;
   }
-  const escalate = rejected >= cap;
+  const escalate = rejected >= cap || Boolean(assessment?.lowConfidenceFields.length);
   const record: KycDocumentRecord = {
     documentId: crypto.randomUUID(),
     applicantAddress,
@@ -98,9 +102,27 @@ export async function storeEncryptedDocument(
     mimeType,
     uploadedAt: new Date().toISOString(),
     envelope,
+    ...(assessment && {
+      ocrAssessment: encryptBuffer(Buffer.from(JSON.stringify(assessment))),
+    }),
   };
   await saveRecord(record);
   return record;
+}
+
+function documentMetadata(record: KycDocumentRecord): ApplicantKycDocument {
+  return {
+    documentId: record.documentId,
+    applicantAddress: record.applicantAddress,
+    documentType: record.documentType ?? "identity",
+    status: record.status ?? "Uploaded",
+    scanStatus: record.scanStatus ?? "clean",
+    originalName: record.originalName,
+    mimeType: record.mimeType,
+    uploadedAt: record.uploadedAt,
+    ...(record.reviewedAt ? { reviewedAt: record.reviewedAt } : {}),
+    ...(record.reviewMessage ? { reviewMessage: record.reviewMessage } : {}),
+  };
 }
 
 /** Lists safe, non-sensitive metadata for one applicant's uploaded documents. */
@@ -120,18 +142,7 @@ export async function listApplicantDocuments(
     try {
       const record = JSON.parse(await fs.readFile(path.join(dir, name), "utf8")) as KycDocumentRecord;
       if (record.applicantAddress !== applicantAddress) return null;
-      return {
-        documentId: record.documentId,
-        applicantAddress: record.applicantAddress,
-        documentType: record.documentType ?? "identity",
-        status: record.status ?? "Uploaded",
-        scanStatus: record.scanStatus ?? "clean",
-        originalName: record.originalName,
-        mimeType: record.mimeType,
-        uploadedAt: record.uploadedAt,
-        ...(record.reviewedAt ? { reviewedAt: record.reviewedAt } : {}),
-        ...(record.reviewMessage ? { reviewMessage: record.reviewMessage } : {}),
-      } satisfies ApplicantKycDocument;
+      return documentMetadata(record);
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
       throw error;
@@ -159,38 +170,36 @@ export async function updateDocumentReview(
     ...(reviewMessage ? { reviewMessage } : { reviewMessage: undefined }),
   };
   await saveRecord(updated);
-  const { envelope: _envelope, ...safeRecord } = updated;
+  const { envelope: _envelope, ocrAssessment: _assessment, ...safeRecord } = updated;
   return safeRecord;
 }
 
-export async function listAllApplicantDocuments(): Promise<ApplicantKycDocument[]> {
-  const dir = getStorageDir();
+type PendingReview = ApplicantKycDocument &
+  Partial<Pick<OcrAssessment, "confidenceThreshold" | "lowConfidenceFields">>;
+
+/** Operator-only. Never include these fields in the applicant document list. */
+export async function listPendingManualReviews(): Promise<PendingReview[]> {
   let names: string[];
   try {
-    names = await fs.readdir(dir);
+    names = await fs.readdir(getStorageDir());
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code === "ENOENT") return [];
     throw err;
   }
-    const records = await Promise.all(names.filter((name) => name.endsWith(".json")).map(async (name) => {
-      try {
-        const record = JSON.parse(await fs.readFile(path.join(dir, name), "utf8")) as KycDocumentRecord;
-        return {
-          documentId: record.documentId,
-          applicantAddress: record.applicantAddress,
-          documentType: record.documentType ?? "identity",
-          status: record.status ?? "Uploaded",
-          scanStatus: record.scanStatus ?? "clean",
-          originalName: record.originalName,
-          mimeType: record.mimeType,
-          uploadedAt: record.uploadedAt,
-          ...(record.reviewMessage ? { reviewMessage: record.reviewMessage } : {}),
-        } satisfies ApplicantKycDocument;
-      } catch {
-        return null;
-      }
-    }));
-    return records.filter((record): record is ApplicantKycDocument => record !== null);
+
+  const records = await Promise.all(names.filter(name => name.endsWith(".json")).map(
+    async (name): Promise<PendingReview | null> => {
+      const record = await getEncryptedDocument(path.basename(name, ".json"));
+      if (record?.status !== "Under Review") return null;
+
+      const metadata = documentMetadata(record);
+      if (!record.ocrAssessment) return metadata;
+      const { confidenceThreshold, lowConfidenceFields }: OcrAssessment =
+        JSON.parse(decryptBuffer(record.ocrAssessment).toString("utf8"));
+      return { ...metadata, confidenceThreshold, lowConfidenceFields };
+    }
+  ));
+  return records.filter((record): record is PendingReview => record !== null);
 }
 
 export async function getEncryptedDocument(documentId: string): Promise<KycDocumentRecord | null> {

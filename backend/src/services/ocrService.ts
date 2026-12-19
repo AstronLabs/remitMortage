@@ -50,6 +50,8 @@ export interface OcrExtractedFields {
 
 export interface OcrResult {
   fields: OcrExtractedFields;
+  /** Provider scores normalized to [0, 1]. Omit fields the engine did not score. */
+  confidence?: Partial<Record<keyof OcrExtractedFields, number>>;
   /** True when extraction ran successfully (even if no fields were found). */
   success: boolean;
   /** Error message when the provider threw, or null. */
@@ -59,6 +61,52 @@ export interface OcrResult {
 /** Injectable OCR provider interface — implement to swap the extraction engine. */
 export interface OcrProvider {
   extract(buffer: Buffer, mimeType: string): Promise<OcrResult>;
+}
+
+// Each of these extracted fields gates KYC submission. Do not automatically
+// treat new provider metadata as critical to the decision.
+const criticalFields = [
+  ["name", "Full legal name"],
+  ["idNumber", "Government ID number"],
+  ["address", "Residential address"],
+] as const;
+
+export interface OcrAssessment {
+  confidenceThreshold: number;
+  scores: NonNullable<OcrResult["confidence"]>;
+  lowConfidenceFields: {
+    fieldName: keyof OcrExtractedFields;
+    label: string;
+    extractedValue: string;
+    confidence: number;
+  }[];
+}
+
+/** Snapshot the upload-time policy and only the values a reviewer needs. */
+export function assessOcrConfidence(result: OcrResult): OcrAssessment | undefined {
+  if (!result.success || !result.confidence) return undefined;
+  const raw = process.env.KYC_OCR_CONFIDENCE_THRESHOLD ?? "0.75";
+  const threshold = Number(raw);
+  if (!raw.trim() || !Number.isFinite(threshold) || threshold < 0 || threshold > 1) {
+    throw new Error("KYC_OCR_CONFIDENCE_THRESHOLD must be between 0 and 1");
+  }
+
+  const scores: OcrAssessment["scores"] = {};
+  const lowConfidenceFields: OcrAssessment["lowConfidenceFields"] = [];
+  for (const [fieldName, label] of criticalFields) {
+    const extractedValue = result.fields[fieldName];
+    const confidence = result.confidence[fieldName];
+    if (extractedValue == null || confidence == null) continue;
+    if (!Number.isFinite(confidence) || confidence < 0 || confidence > 1) {
+      throw new Error("Invalid OCR confidence score");
+    }
+    scores[fieldName] = confidence;
+    if (confidence < threshold) {
+      lowConfidenceFields.push({ fieldName, label, extractedValue, confidence });
+    }
+  }
+  if (!Object.keys(scores).length) return undefined;
+  return { confidenceThreshold: threshold, scores, lowConfidenceFields };
 }
 
 // ---------------------------------------------------------------------------

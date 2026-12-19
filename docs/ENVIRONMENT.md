@@ -99,6 +99,19 @@ throughout, so point liveness probes there and readiness probes at
 Keep the larger of the two (plus ~5s) below the orchestrator's
 `terminationGracePeriodSeconds`.
 
+## KYC OCR review
+
+Set `KYC_OCR_CONFIDENCE_THRESHOLD` on the backend to a number from 0 to 1
+(default `0.75`). The upload goes to staff review if the OCR provider reports
+a score below this threshold for an extracted name, government ID number or
+residential address. All three fields are used in the KYC confirmation step.
+Scores equal to the threshold pass. Providers that do not report confidence,
+including the default regex extractor, keep the existing confirmation flow.
+
+Operators can see the original threshold, flagged fields, values and scores
+at `GET /api/kyc/reviews/pending/manual`. Changing the threshold affects new
+uploads only. Confirming a field does not clear a staff review hold.
+
 ## Admin Search
 
 | Variable | Default | Meaning |
