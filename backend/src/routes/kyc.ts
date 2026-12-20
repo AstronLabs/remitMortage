@@ -10,13 +10,13 @@ import { encryptKycUpload, KycUploadRequest } from "../middleware/kycEncryption.
 import {
   storeEncryptedDocument,
   getEncryptedDocument,
-  listAllApplicantDocuments,
+  listPendingManualReviews,
   updateDocumentReview,
   type KycDocumentStatus,
 } from "../services/kycStorage.js";
 import { decryptBuffer } from "../services/kmsEncryption.js";
 import { issueKycAccessToken, verifyKycAccessToken } from "../services/kycAccessToken.js";
-import { extractKycFields } from "../services/ocrService.js";
+import { assessOcrConfidence, extractKycFields } from "../services/ocrService.js";
 import { analyzeAndRecordDocument } from "../services/kycDocumentForensics.js";
 import {
   verifyEmployment,
@@ -70,11 +70,7 @@ function requireOperatorKey(req: Request, res: Response, next: NextFunction) {
 // ---------------------------------------------------------------------------
 // OCR extraction middleware
 //
-// Runs on the raw plaintext buffer BEFORE encryptKycUpload zeros it.
-// Stores the OcrResult on req so the final handler can persist it after
-// the document ID is known.  Extraction errors are non-fatal — the upload
-// succeeds regardless; the OcrResult records the failure.
-// ---------------------------------------------------------------------------
+// Hold a copy for extraction and forensics after upload encryption.
 interface OcrRequest extends Request {
   _ocrMimeType?: string;
   _ocrBuffer?: Buffer;
@@ -113,15 +109,8 @@ function captureBufferForOcr(
 // ---------------------------------------------------------------------------
 // POST /api/kyc/:address/upload
 //
-// Changes from the original route:
-//   1. captureBufferForOcr runs between multer and encryptKycUpload to save
-//      the plaintext bytes for OCR.
-//   2. After storeEncryptedDocument succeeds, OCR extraction runs on the saved
-//      buffer and the result is persisted to KycOcrResult.
-//   3. The 201 response body is extended with an `ocr` object so the
-//      frontend can pre-fill onboarding fields immediately.
-//
-// All original upload/auth/encryption behaviour is preserved unchanged.
+// Evaluate confidence before the first write so a document requiring staff
+// review is never visible to an automated worker as an ordinary upload.
 // ---------------------------------------------------------------------------
 
 /**
@@ -133,7 +122,7 @@ function captureBufferForOcr(
  *       Accepts a multipart KYC document (passport, payroll stub, credit
  *       rating, etc.), envelope-encrypts it in-memory before it ever touches
  *       storage, and persists only the ciphertext to the private document
- *       bucket. Runs OCR on the plaintext buffer before encryption and returns
+ *       bucket. Runs OCR on a copy of the plaintext buffer and returns
  *       extracted name/idNumber/address fields (marked unconfirmed) so the
  *       frontend can pre-fill the onboarding form.
  *     tags:
@@ -163,6 +152,9 @@ function captureBufferForOcr(
  *                 documentId: { type: string }
  *                 uploadedAt: { type: string, format: date-time }
  *                 scanStatus: { type: string, enum: [clean] }
+ *                 status: { type: string, enum: ["Under Review"] }
+ *                 manualReviewRequired: { type: boolean }
+ *                 message: { type: string }
  *                 ocr:
  *                   type: object
  *                   required: [ocrFailed]
@@ -233,19 +225,17 @@ kycRouter.post(
         return;
       }
 
-      // Store the encrypted document (existing behaviour — unchanged)
+      const ocrBuffer = req._ocrBuffer ?? Buffer.alloc(0);
+      const ocrMime = req._ocrMimeType ?? req.file.mimetype;
+      const ocrResult = await extractKycFields(ocrBuffer, ocrMime);
       const record = await storeEncryptedDocument(
         address,
         documentType,
         req.file.originalname,
         req.file.mimetype,
-        req.kycEnvelope
+        req.kycEnvelope,
+        assessOcrConfidence(ocrResult)
       );
-
-      // Run OCR on the plaintext buffer captured before encryption
-      const ocrBuffer = req._ocrBuffer ?? Buffer.alloc(0);
-      const ocrMime = req._ocrMimeType ?? req.file.mimetype;
-      const ocrResult = await extractKycFields(ocrBuffer, ocrMime);
 
       // Metadata forgery analysis on the same plaintext copy (issue #813).
       // A flag routes the document to manual review; it never rejects the
@@ -286,6 +276,7 @@ kycRouter.post(
         uploadedAt: record.uploadedAt,
         scanStatus: record.scanStatus,
         ...(record.manualReviewRequired && {
+          manualReviewRequired: true,
           status: record.status,
           message: record.reviewMessage,
         }),
@@ -422,7 +413,8 @@ kycRouter.post(
  *       Validates that all OCR-extracted fields have been confirmed by the
  *       applicant.  Rejects the submission if any extracted field is still
  *       unconfirmed.  When OCR could not extract any field (ocrFailed=true)
- *       the check is skipped and the manual-entry path continues unchanged.
+ *       only the confirmation check is skipped. A document flagged for staff
+ *       review must have been accepted before it can be submitted.
  *     tags:
  *       - KYC
  *     parameters:
@@ -439,6 +431,8 @@ kycRouter.post(
  *         description: Document does not belong to the authenticated wallet.
  *       404:
  *         description: Document not found.
+ *       409:
+ *         description: Staff review is pending or the document was rejected.
  */
 kycRouter.post(
   "/:documentId/submit",
@@ -446,35 +440,35 @@ kycRouter.post(
   async (req: AuthenticatedRequest, res: Response) => {
     const documentId = String(req.params.documentId);
 
-    const ocrRecord = await getOcrResult(documentId);
-
-    // Issue #760: ownership is enforced even when there is no OCR record
-    // (pre-OCR documents) or OCR failed — fall back to the encrypted-document
-    // owner record instead of allowing cross-user submits.
-    if (!ocrRecord || ocrRecord.ocrFailed) {
-      const stored = await getEncryptedDocument(documentId);
-      if (!stored) {
-        res.status(404).json({ error: "document_not_found" });
-        return;
-      }
-      if (req.user?.walletAddress !== stored.applicantAddress) {
-        res.status(403).json({
-          error: "forbidden",
-          message: "You may only submit documents for your own address.",
-        });
-        return;
-      }
-      // Manual-entry path: no OCR confirmations to enforce.
-      res.json({ submitted: true, documentId });
+    // The encrypted record owns the review decision, even if the optional
+    // OCR row could not be written or the applicant confirmed every field.
+    const stored = await getEncryptedDocument(documentId);
+    if (!stored) {
+      res.status(404).json({ error: "document_not_found" });
+      return;
+    }
+    const owner = req.user?.walletAddress;
+    if (owner !== stored.applicantAddress) {
+      res.status(403).json({ error: "forbidden", message: "You may only submit documents for your own address." });
+      return;
+    }
+    if (stored.manualReviewRequired && stored.status !== "Accepted") {
+      res.status(409).json({
+        error: stored.status === "Rejected" ? "document_rejected" : "manual_review_required",
+        submitted: false,
+        documentId,
+        status: stored.status,
+      });
       return;
     }
 
-    // OCR produced extractable fields — owner check + confirmation gate.
-    if (req.user?.walletAddress !== ocrRecord.applicantAddress) {
-      res.status(403).json({
-        error: "forbidden",
-        message: "You may only submit documents for your own address.",
-      });
+    const ocrRecord = await getOcrResult(documentId);
+    if (!ocrRecord || ocrRecord.ocrFailed) {
+      res.json({ submitted: true, documentId });
+      return;
+    }
+    if (owner !== ocrRecord.applicantAddress) {
+      res.status(403).json({ error: "forbidden", message: "You may only submit documents for your own address." });
       return;
     }
 
@@ -829,10 +823,47 @@ kycRouter.get(
   }
 );
 
+/**
+ * @openapi
+ * /api/kyc/reviews/pending/manual:
+ *   get:
+ *     summary: List documents awaiting staff review
+ *     description: Only operators can see the fields that triggered an OCR hold.
+ *     tags: [KYC]
+ *     parameters:
+ *       - in: header
+ *         name: x-admin-api-key
+ *         required: true
+ *         schema: { type: string }
+ *     responses:
+ *       200:
+ *         description: Pending documents with the threshold in effect at upload and any flagged values.
+ *         content:
+ *           application/json:
+ *             schema:
+ *               type: array
+ *               items:
+ *                 type: object
+ *                 properties:
+ *                   documentId: { type: string }
+ *                   status: { type: string, enum: ["Under Review"] }
+ *                   confidenceThreshold: { type: number, minimum: 0, maximum: 1 }
+ *                   lowConfidenceFields:
+ *                     type: array
+ *                     items:
+ *                       type: object
+ *                       required: [fieldName, label, extractedValue, confidence]
+ *                       properties:
+ *                         fieldName: { type: string, enum: [name, idNumber, address] }
+ *                         label: { type: string }
+ *                         extractedValue: { type: string }
+ *                         confidence: { type: number, minimum: 0, maximum: 1 }
+ *       401:
+ *         description: Missing or invalid operator API key.
+ */
 kycRouter.get("/reviews/pending/manual", requireOperatorKey, async (_req, res, next) => {
   try {
-    const documents = await listAllApplicantDocuments();
-    res.json(documents.filter(doc => doc.status === "Under Review"));
+    res.json(await listPendingManualReviews());
   } catch (error) { next(error); }
 });
 

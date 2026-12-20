@@ -458,10 +458,24 @@ export const OPERATION_EXAMPLES: Readonly<Record<string, OperationExamples>> = {
   },
   "POST /api/kyc/{documentId}/submit": {
     responses: {
-      200: { documentId: UUID, status: "submitted", submittedAt: TS },
+      200: { documentId: UUID, submitted: true },
       400: badRequest,
       403: forbidden,
       404: notFound,
+      409: { documentId: UUID, submitted: false, status: "Under Review", error: "manual_review_required" },
+    },
+  },
+  "GET /api/kyc/reviews/pending/manual": {
+    responses: {
+      200: [{
+        documentId: UUID,
+        status: "Under Review",
+        confidenceThreshold: 0.75,
+        lowConfidenceFields: [
+          { fieldName: "idNumber", label: "Government ID number", extractedValue: "TEST1234", confidence: 0.51 },
+        ],
+      }],
+      401: unauthorized,
     },
   },
   "GET /api/kyc/{documentId}/ocr": {
