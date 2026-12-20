@@ -529,6 +529,35 @@ fn test_release_disburses_via_cross_contract() {
 }
 
 #[test]
+fn split_release_pays_recipients_and_rejects_invalid_shares() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let h = setup(&env, 2, 2, 5_000, 10_000);
+    let pid = proposal_id(&env);
+    h.milestone.propose_milestone(&h.contractor, &pid, &loan_id(&env), &1_000i128, &evidence(&env), &cidv0(&env), &DefaultResolution::Refund);
+    let first = Address::generate(&env);
+    let second = Address::generate(&env);
+    let mut split = Vec::new(&env);
+    split.push_back(RecipientShare { recipient: first.clone(), share_bps: 3_333 });
+    split.push_back(RecipientShare { recipient: second.clone(), share_bps: 6_667 });
+    h.milestone.set_milestone_split(&pid, &split);
+    h.milestone.approve_milestone(&h.approvers.get(0).unwrap(), &pid);
+    h.milestone.approve_milestone(&h.approvers.get(1).unwrap(), &pid);
+    env.ledger().set_sequence_number(100);
+    h.milestone.release_milestone(&pid);
+    let token = token::Client::new(&env, &h.token);
+    assert_eq!(token.balance(&first), 334);
+    assert_eq!(token.balance(&second), 666);
+
+    let invalid_pid = BytesN::from_array(&env, &[3u8; 32]);
+    h.milestone.propose_milestone(&h.contractor, &invalid_pid, &loan_id(&env), &100i128, &evidence(&env), &cidv0(&env), &DefaultResolution::Refund);
+    let mut invalid = Vec::new(&env);
+    invalid.push_back(RecipientShare { recipient: first, share_bps: 4_000 });
+    invalid.push_back(RecipientShare { recipient: second, share_bps: 5_000 });
+    assert_eq!(h.milestone.try_set_milestone_split(&invalid_pid, &invalid), Err(Ok(MilestoneError::InvalidAmount)));
+}
+
+#[test]
 fn test_release_before_approved_fails() {
     let env = Env::default();
     env.mock_all_auths();

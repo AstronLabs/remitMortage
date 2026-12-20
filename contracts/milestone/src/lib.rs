@@ -17,6 +17,7 @@ mod state_machine;
 mod types;
 
 pub use types::DefaultResolution;
+pub use types::RecipientShare;
 
 use crate::errors::MilestoneError;
 use crate::types::{
@@ -52,6 +53,43 @@ pub struct MilestoneContract;
 
 /// Internal helpers.
 impl MilestoneContract {
+    fn disburse_to_recipients(
+        env: &Env,
+        config: &MilestoneConfig,
+        record: &MilestoneRecord,
+        amount: i128,
+    ) {
+        let recipients = record.recipients.clone().unwrap_or_else(|| {
+            let mut one = Vec::new(env);
+            one.push_back(RecipientShare {
+                recipient: record.contractor.clone(),
+                share_bps: 10_000,
+            });
+            one
+        });
+        let mut base_total = 0i128;
+        for recipient in recipients.iter() {
+            base_total = base_total
+                .saturating_add(amount.saturating_mul(recipient.share_bps as i128) / 10_000);
+        }
+        for i in 0..recipients.len() {
+            let recipient = recipients.get_unchecked(i);
+            let mut share_amount = amount.saturating_mul(recipient.share_bps as i128) / 10_000;
+            if i == 0 {
+                share_amount = share_amount.saturating_add(amount.saturating_sub(base_total));
+            }
+            if share_amount > 0 {
+                let args: Vec<Val> = vec![
+                    env,
+                    record.loan_id.clone().into_val(env),
+                    recipient.recipient.into_val(env),
+                    share_amount.into_val(env),
+                ];
+                env.invoke_contract::<()>(&config.lending_pool, &symbol_short!("disburse"), args);
+            }
+        }
+    }
+
     fn read_config(env: &Env) -> Result<MilestoneConfig, MilestoneError> {
         env.storage()
             .instance()
@@ -321,6 +359,7 @@ impl MilestoneContract {
         let record = MilestoneRecord {
             loan_id,
             contractor,
+            recipients: None,
             amount,
             evidence_hash,
             cid,
@@ -506,6 +545,39 @@ impl MilestoneContract {
         Ok(())
     }
 
+    /// Configure an optional recipient split for a proposed milestone. Shares are basis points.
+    /// The configured recipients must sum to exactly 10,000 basis points.
+    pub fn set_milestone_split(
+        env: Env,
+        proposal_id: BytesN<32>,
+        recipients: Vec<RecipientShare>,
+    ) -> Result<(), MilestoneError> {
+        let config = Self::read_config(&env)?;
+        config.admin.require_auth();
+        if recipients.is_empty() {
+            return Err(MilestoneError::InvalidAmount);
+        }
+        let mut sum = 0u32;
+        for recipient in recipients.iter() {
+            if recipient.share_bps == 0 {
+                return Err(MilestoneError::InvalidAmount);
+            }
+            sum = sum
+                .checked_add(recipient.share_bps)
+                .ok_or(MilestoneError::InvalidAmount)?;
+        }
+        if sum != 10_000 {
+            return Err(MilestoneError::InvalidAmount);
+        }
+        let mut record = Self::read_milestone(&env, &proposal_id)?;
+        if record.status != MilestoneStatus::Proposed {
+            return Err(MilestoneError::InvalidStatus);
+        }
+        record.recipients = Some(recipients);
+        Self::set_milestone(&env, &proposal_id, &record);
+        Ok(())
+    }
+
     /// Release an approved milestone by disbursing its funds from the lending
     /// pool to the contractor via a cross-contract call.
     ///
@@ -541,14 +613,7 @@ impl MilestoneContract {
             // Cross-contract call: lending_pool.disburse(loan_id, contractor, amount).
             // The lending pool enforces its own caps (e.g. loan principal) and
             // traps if the amount is invalid, which reverts this release.
-            let func: Symbol = symbol_short!("disburse");
-            let args: Vec<Val> = vec![
-                &env,
-                record.loan_id.clone().into_val(&env),
-                record.contractor.clone().into_val(&env),
-                remaining.into_val(&env),
-            ];
-            env.invoke_contract::<()>(&config.lending_pool, &func, args);
+            Self::disburse_to_recipients(&env, &config, &record, remaining);
 
             record.released_amount = record.amount;
             record.status = MilestoneStatus::Disbursed;
@@ -619,14 +684,7 @@ impl MilestoneContract {
                 return Err(MilestoneError::TimelockNotElapsed);
             }
 
-            let func: Symbol = symbol_short!("disburse");
-            let args: Vec<Val> = vec![
-                &env,
-                record.loan_id.clone().into_val(&env),
-                record.contractor.clone().into_val(&env),
-                release_amount.into_val(&env),
-            ];
-            env.invoke_contract::<()>(&config.lending_pool, &func, args);
+            Self::disburse_to_recipients(&env, &config, &record, release_amount);
 
             record.released_amount += release_amount;
             if record.released_amount >= record.amount {
@@ -1189,14 +1247,11 @@ impl MilestoneContract {
 
             let (outcome, recipient) = match record.default_resolution.clone() {
                 DefaultResolution::Release(recipient) => {
-                    let func: Symbol = symbol_short!("disburse");
-                    let args: Vec<Val> = vec![
-                        &env,
-                        record.loan_id.clone().into_val(&env),
-                        recipient.clone().into_val(&env),
-                        record.amount.into_val(&env),
-                    ];
-                    env.invoke_contract::<()>(&config.lending_pool, &func, args);
+                    let mut release_record = record.clone();
+                    if release_record.recipients.is_none() {
+                        release_record.contractor = recipient.clone();
+                    }
+                    Self::disburse_to_recipients(&env, &config, &release_record, record.amount);
                     record.released_amount = record.amount;
                     record.status = MilestoneStatus::Disbursed;
                     (symbol_short!("release"), Some(recipient))
