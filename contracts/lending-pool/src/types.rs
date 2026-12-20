@@ -276,6 +276,23 @@ pub struct InvestorRecord {
     pub first_loss_cap_bps: Option<u32>,
 }
 
+/// Immutable pool totals captured when an administrator closes a period.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct ReportingSnapshot {
+    pub total_deposits: i128,
+    pub outstanding_principal: i128,
+    pub total_losses: i128,
+    pub total_yield_paid: i128,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct DepositReviewWindow {
+    pub started_at: u32,
+    pub total: i128,
+}
+
 /// Per-tranche aggregate metrics stored in instance storage.
 #[contracttype]
 #[derive(Clone, Debug, PartialEq)]
@@ -884,11 +901,6 @@ pub enum PoolExtKey {
     /// weight. Absent means decay is disabled and every position votes at
     /// full weight.
     VoteWeightDecay,
-    /// Admin-set maximum amount a single `emergency_withdraw` call may move.
-    /// Absent or `0` means emergency withdrawals are disabled.
-    EmergencyWithdrawCap,
-    /// Lifetime amount moved out of the pool by `emergency_withdraw`.
-    TotalEmergencyWithdrawn,
     /// Id of the fee schedule version currently in force. Absent means `0`.
     CurrentFeeScheduleVersion,
     /// A fee schedule version, keyed by its id. Versions are never removed,
@@ -1327,4 +1339,19 @@ pub struct ScheduleView {
     pub payments_missed: u32,
     pub interest_only_months: u32,
     pub phase: LoanPhase,
+}
+
+/// Dedicated keys for compliance, reporting snapshots, and prepayment notices.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub enum ExtraKey {
+    InvestorCumulativeDeposit(Address),
+    InvestorReverify(Address),
+    InvestorDepositReviewWindow(Address),
+    ReverifyThreshold,
+    LastClosedPeriod,
+    ReportingSnapshot(u32),
+    PrepayNoticeThresholdBps,
+    PrepayNoticeLedgers,
+    PrepayNotice(BytesN<32>),
 }

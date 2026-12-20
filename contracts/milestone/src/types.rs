@@ -71,6 +71,8 @@ pub struct MilestoneRecord {
     pub loan_id: BytesN<32>,
     /// Contractor who receives the disbursement.
     pub contractor: Address,
+    /// Optional validated recipient split. Shares use basis points and total 10,000.
+    pub recipients: Option<Vec<RecipientShare>>,
     /// Amount to release for this milestone.
     pub amount: i128,
     /// IPFS evidence hash (content digest) proving milestone completion.
@@ -106,6 +108,13 @@ pub struct MilestoneRecord {
     /// while the milestone is still `Proposed`. Never applies to a milestone
     /// that was approved, rejected or otherwise acted on before then.
     pub default_resolution: DefaultResolution,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct RecipientShare {
+    pub recipient: Address,
+    pub share_bps: u32,
 }
 
 /// A proposal to change the budget for an existing (pending) milestone.

@@ -214,6 +214,9 @@ mod test_early_exit_fee;
 #[cfg(test)]
 mod test_emergency_withdraw;
 
+#[cfg(test)]
+mod test_issue_features;
+
 pub use crate::errors::{
     BatchRepayError, BatchWhitelistError, BatchYieldPayoutError, EmergencyWithdrawError,
     LoanAssumptionError, MigrationError, PoolError, RateAdjustmentError, TermYieldError,
@@ -223,7 +226,7 @@ pub use crate::term_yield::{TermLot, YieldTier};
 use crate::events::{emit_event, emit_event_with_legacy};
 pub use crate::types::{
     AdminActionInfo, BatchDisburseItem, BatchRepayItem, BorrowRateCurve, CreditLine,
-    DailyRepaymentWindow, DataKey, DepositGraceLot, EarlyRepaymentFeeSchedule, FeatureKey, FeeSchedule,
+    DailyRepaymentWindow, DataKey, DepositGraceLot, DepositReviewWindow, EarlyRepaymentFeeSchedule, ExtraKey, FeatureKey, FeeSchedule,
     HalvingInfo, InvestorLockupPosition, InvestorRecord, LoanAssumptionRequest,
     LoanClosingStatement, LoanCollateralRecord, LoanIntroConfig, LoanOriginTerms, LoanPhase,
     LoanPortabilitySnapshot, LoanRecord, LoanStatus, LoanSummary, LoanSummaryPage, LockupTier,
@@ -231,7 +234,7 @@ pub use crate::types::{
     PendingHaircutChange, PendingRateCurveChange,
     PendingUpgradeRecord, PendingWindDown, PoolConfig, PoolExtKey, PoolHealth, ProofOfReserves,
     QueuedWithdrawal, RepaymentAssetRecord, RepaymentSchedule, RestructureProposal, RiskTier,
-    ScheduleView, Tranche, TrancheInfo, VersionRange, VoteWeightDecay, WindDownStatus, YieldMode, YieldPayout,
+    ScheduleView, Tranche, TrancheInfo, VersionRange, VoteWeightDecay, WindDownStatus, YieldMode, YieldPayout, ReportingSnapshot,
 };
 use soroban_sdk::xdr::ToXdr;
 use soroban_sdk::{
@@ -2573,6 +2576,16 @@ impl LendingPoolContract {
             .set(&PoolExtKey::OutstandingPrincipal, &next);
     }
 
+    fn check_prepayment_notice(env: &Env, loan_id: &BytesN<32>, amount: i128, balance: i128) -> Result<(), PoolError> {
+        let threshold: u32 = env.storage().instance().get(&ExtraKey::PrepayNoticeThresholdBps).unwrap_or(0);
+        if threshold == 0 || amount.saturating_mul(10_000) <= balance.saturating_mul(threshold as i128) { return Ok(()); }
+        let duration: u32 = env.storage().instance().get(&ExtraKey::PrepayNoticeLedgers).unwrap_or(0);
+        let notified: Option<u32> = env.storage().persistent().get(&ExtraKey::PrepayNotice(loan_id.clone()));
+        if !notified.map(|at| env.ledger().sequence() >= at.saturating_add(duration)).unwrap_or(false) { return Err(PoolError::TimelockActive); }
+        env.storage().persistent().remove(&ExtraKey::PrepayNotice(loan_id.clone()));
+        Ok(())
+    }
+
     fn read_borrow_rate_curve(env: &Env) -> Option<BorrowRateCurve> {
         env.storage().instance().get(&PoolExtKey::BorrowRateCurve)
     }
@@ -2990,6 +3003,25 @@ impl LendingPoolContract {
                 record.first_loss_cap_bps = first_loss_cap_bps;
             }
             Self::set_investor(&env, &investor, &record);
+
+            let cumulative = env.storage().persistent()
+                .get::<ExtraKey, i128>(&ExtraKey::InvestorCumulativeDeposit(investor.clone()))
+                .unwrap_or(0).saturating_add(amount);
+            env.storage().persistent().set(&ExtraKey::InvestorCumulativeDeposit(investor.clone()), &cumulative);
+            env.storage().persistent().extend_ttl(&ExtraKey::InvestorCumulativeDeposit(investor.clone()), INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+            let threshold: i128 = env.storage().instance().get(&ExtraKey::ReverifyThreshold).unwrap_or(0);
+            let current = env.ledger().sequence();
+            let previous: Option<DepositReviewWindow> = env.storage().persistent().get(&ExtraKey::InvestorDepositReviewWindow(investor.clone()));
+            let window = match previous {
+                Some(old) if current < old.started_at.saturating_add(LEDGERS_PER_MONTH) => DepositReviewWindow { started_at: old.started_at, total: old.total.saturating_add(amount) },
+                _ => DepositReviewWindow { started_at: current, total: amount },
+            };
+            env.storage().persistent().set(&ExtraKey::InvestorDepositReviewWindow(investor.clone()), &window);
+            env.storage().persistent().extend_ttl(&ExtraKey::InvestorDepositReviewWindow(investor.clone()), INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+            if threshold > 0 && (amount > threshold || window.total > threshold) {
+                env.storage().persistent().set(&ExtraKey::InvestorReverify(investor.clone()), &true);
+                env.storage().persistent().extend_ttl(&ExtraKey::InvestorReverify(investor.clone()), INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+            }
 
             let debt_balance = Self::read_debt_balance(&env, &investor, &tranche) + amount;
             Self::set_debt_balance(&env, &investor, &tranche, debt_balance);
@@ -5606,6 +5638,7 @@ impl LendingPoolContract {
         let interest = (loan.principal * loan.interest_rate_bps as i128) / 10_000;
         let total_owed = loan.principal + interest;
         let remaining = loan.outstanding_debt;
+        Self::check_prepayment_notice(&env, &loan_id, amount, remaining)?;
 
         // A quoted payoff settles at exactly the quoted amount: forgive any
         // interest that accrued after the quote instead of rejecting the
@@ -6090,6 +6123,7 @@ impl LendingPoolContract {
         if amount > outstanding_principal || amount > loan.outstanding_debt {
             return Err(PoolError::OverPayment);
         }
+        Self::check_prepayment_notice(&env, &loan_id, amount, loan.outstanding_debt)?;
 
         // Same fraud-containment cap as `repay`.
         Self::consume_daily_repayment_allowance(&env, &borrower, amount)?;
@@ -6221,6 +6255,7 @@ impl LendingPoolContract {
         }
         Self::consume_daily_repayment_allowance(&env, &borrower, amount)?;
         Self::accrue_interest(&env, &mut loan);
+        Self::check_prepayment_notice(&env, &loan_id, amount, loan.outstanding_debt)?;
         Self::settle_quoted_payoff(
             &env, &config, &loan_id, &mut loan, &borrower, amount, false, None,
         )?;
@@ -9627,6 +9662,72 @@ impl LendingPoolContract {
     /// early-prepayment penalty is waived. `0` means the waiver is disabled.
     pub fn get_prepay_waiver_ledgers(env: Env) -> Result<u32, PoolError> {
         Ok(Self::read_config(&env)?.prepay_waiver_ledgers)
+    }
+
+    /// Set the amount threshold that informationally flags investor deposits for review.
+    pub fn set_reverify_threshold(env: Env, amount: i128) -> Result<(), PoolError> {
+        let config = Self::read_config(&env)?;
+        Self::authorize_admin_action(&env, &config.admin, "set_reverify_threshold");
+        if amount < 0 { return Err(PoolError::InvalidAmount); }
+        env.storage().instance().set(&ExtraKey::ReverifyThreshold, &amount);
+        Ok(())
+    }
+
+    pub fn get_reverify_threshold(env: Env) -> i128 {
+        env.storage().instance().get(&ExtraKey::ReverifyThreshold).unwrap_or(0)
+    }
+
+    pub fn get_investor_verification_status(env: Env, investor: Address) -> (i128, bool) {
+        let total = env.storage().persistent().get(&ExtraKey::InvestorCumulativeDeposit(investor.clone())).unwrap_or(0);
+        let flagged = env.storage().persistent().get(&ExtraKey::InvestorReverify(investor)).unwrap_or(false);
+        (total, flagged)
+    }
+
+    /// Snapshot pool totals for the next sequential period. Closed records are immutable.
+    pub fn close_reporting_period(env: Env, period: u32) -> Result<(), PoolError> {
+        let config = Self::read_config(&env)?;
+        Self::authorize_admin_action(&env, &config.admin, "close_reporting_period");
+        let previous: u32 = env.storage().instance().get(&ExtraKey::LastClosedPeriod).unwrap_or(0);
+        if period != previous.saturating_add(1) { return Err(PoolError::InvalidAmount); }
+        let snapshot = ReportingSnapshot {
+            total_deposits: Self::read_total_deposited(&env),
+            outstanding_principal: Self::read_outstanding_principal(&env),
+            total_losses: Self::read_total_defaulted_loss(&env),
+            total_yield_paid: Self::read_tranche_info(&env, &Tranche::Senior).total_yield_distributed
+                + Self::read_tranche_info(&env, &Tranche::Junior).total_yield_distributed,
+        };
+        env.storage().persistent().set(&ExtraKey::ReportingSnapshot(period), &snapshot);
+        env.storage().persistent().extend_ttl(&ExtraKey::ReportingSnapshot(period), INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+        env.storage().instance().set(&ExtraKey::LastClosedPeriod, &period);
+        Ok(())
+    }
+
+    pub fn get_reporting_snapshot(env: Env, period: u32) -> Option<ReportingSnapshot> {
+        let key = ExtraKey::ReportingSnapshot(period);
+        let snapshot = env.storage().persistent().get(&key);
+        if snapshot.is_some() {
+            env.storage().persistent().extend_ttl(&key, INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+        }
+        snapshot
+    }
+
+    /// Set a relative large-prepayment trigger and the required notice delay in ledgers.
+    pub fn set_prepayment_notice_config(env: Env, threshold_bps: u32, notice_ledgers: u32) -> Result<(), PoolError> {
+        let config = Self::read_config(&env)?;
+        Self::authorize_admin_action(&env, &config.admin, "set_prepayment_notice_config");
+        if threshold_bps > 10_000 { return Err(PoolError::InvalidAmount); }
+        env.storage().instance().set(&ExtraKey::PrepayNoticeThresholdBps, &threshold_bps);
+        env.storage().instance().set(&ExtraKey::PrepayNoticeLedgers, &notice_ledgers);
+        Ok(())
+    }
+
+    pub fn notify_prepayment(env: Env, borrower: Address, loan_id: BytesN<32>) -> Result<(), PoolError> {
+        borrower.require_auth();
+        let loan = Self::read_loan(&env, &loan_id)?;
+        if loan.borrower != borrower || loan.status != LoanStatus::Approved { return Err(PoolError::InvalidLoanState); }
+        env.storage().persistent().set(&ExtraKey::PrepayNotice(loan_id.clone()), &env.ledger().sequence());
+        env.storage().persistent().extend_ttl(&ExtraKey::PrepayNotice(loan_id.clone()), INSTANCE_LIFETIME_THRESHOLD, INSTANCE_BUMP_AMOUNT);
+        Ok(())
     }
 
     /// Configure the declining early-repayment fee schedule. Admin-only.
