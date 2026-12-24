@@ -24,6 +24,11 @@ use crate::liquidity_reserve::ReserveKey;
 use crate::pause_reason::PauseReasonKey;
 use crate::referral::ReferralKey;
 use crate::servicing_transfer::ServicingKey;
+use crate::loan_standing::LoanStandingKey;
+use crate::loan_bundle::LoanBundleKey;
+use crate::credit_line_redraw::CreditLineTermKey;
+use crate::rate_tier::RateTierKey;
+use crate::benchmark_rate::BenchmarkKey;
 use crate::term_yield::TermYieldKey;
 use crate::types::{DataKey, FeatureKey, PauseGroup, Tranche};
 use soroban_sdk::{testutils::Address as _, Address, BytesN, Env, Symbol};
@@ -194,6 +199,28 @@ fn test_storage_keys_do_not_collide() {
         LifetimeCap,
         LoanGraceCount(id.clone()),
     ));
+    cases.extend(key_cases!(&env, LoanStandingKey;
+        BorrowerLoanIds(a.clone()),
+    ));
+    cases.extend(key_cases!(&env, LoanBundleKey;
+        LoanAssignee(id.clone()),
+        LoanInBundle(id.clone()),
+        Bundle(7u64),
+        NextBundleId,
+    ));
+    cases.extend(key_cases!(&env, CreditLineTermKey;
+        CreditLineMaturity(a.clone()),
+    ));
+    cases.extend(key_cases!(&env, RateTierKey;
+        TierLadder,
+        TierStreakThreshold,
+        BorrowerTierLevel(a.clone()),
+        OnTimeStreak(a.clone()),
+    ));
+    cases.extend(key_cases!(&env, BenchmarkKey;
+        BenchmarkOracle,
+        BenchmarkSpreadBps,
+    ));
 
     let types_src = include_str!("types.rs");
     assert_storage_keys(
@@ -215,6 +242,11 @@ fn test_storage_keys_do_not_collide() {
             ("GraceCapKey", include_str!("grace_cap.rs")),
             ("EarlyExitKey", include_str!("early_exit_fee.rs")),
             ("TermYieldKey", include_str!("term_yield.rs")),
+            ("LoanStandingKey", include_str!("loan_standing.rs")),
+            ("LoanBundleKey", include_str!("loan_bundle.rs")),
+            ("CreditLineTermKey", include_str!("credit_line_redraw.rs")),
+            ("RateTierKey", include_str!("rate_tier.rs")),
+            ("BenchmarkKey", include_str!("benchmark_rate.rs")),
         ],
         &cases,
     );

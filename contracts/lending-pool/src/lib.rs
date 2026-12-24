@@ -28,6 +28,11 @@ mod cost_basis;
 mod deprecation;
 mod liquidity_reserve;
 mod pause_reason;
+mod loan_standing;
+mod loan_bundle;
+mod credit_line_redraw;
+mod rate_tier;
+mod benchmark_rate;
 mod referral;
 mod servicing_transfer;
 mod types;
@@ -216,6 +221,14 @@ mod test_emergency_withdraw;
 
 #[cfg(test)]
 mod test_issue_features;
+#[cfg(test)]
+mod test_loan_bundle;
+#[cfg(test)]
+mod test_credit_line_redraw;
+#[cfg(test)]
+mod test_rate_tier;
+#[cfg(test)]
+mod test_benchmark_rate;
 
 pub use crate::errors::{
     BatchRepayError, BatchWhitelistError, BatchYieldPayoutError, EmergencyWithdrawError,
@@ -2530,10 +2543,22 @@ impl LendingPoolContract {
         }
     }
 
+    /// Resolve the borrower's loan interest rate, capped at the rate of any
+    /// tier they have earned through on-time payments.
+    fn resolve_borrower_interest_rate(env: &Env, borrower: &Address) -> Result<u32, PoolError> {
+        let rate = Self::resolve_untiered_interest_rate(env, borrower)?;
+        // A rate tier earned through on-time payments can only lower the rate.
+        Ok(match rate_tier::earned_tier_rate(env, borrower) {
+            Some(tier_rate) => rate.min(tier_rate),
+            None => rate,
+        })
+    }
+
     /// Resolve the borrower's loan interest rate from the configured verification
     /// registry, or fall back to the utilization-based kinked borrow rate curve
-    /// (when configured) or the flat pool default.
-    fn resolve_borrower_interest_rate(env: &Env, borrower: &Address) -> Result<u32, PoolError> {
+    /// (when configured) or the base borrow rate (benchmark-pegged when a
+    /// benchmark oracle is configured, otherwise the flat pool default).
+    fn resolve_untiered_interest_rate(env: &Env, borrower: &Address) -> Result<u32, PoolError> {
         if let Some(registry) = Self::read_verification_registry(env) {
             match Self::try_get_verification_score(env, &registry, borrower) {
                 Some(score) => Ok(Self::interest_rate_from_score(score)),
@@ -2543,7 +2568,7 @@ impl LendingPoolContract {
             let utilization = Self::calculate_utilization(env);
             Ok(Self::evaluate_rate_curve(&curve, utilization))
         } else {
-            Ok(Self::read_config(env)?.interest_rate_bps)
+            Self::base_borrow_rate(env)
         }
     }
 
@@ -3749,6 +3774,7 @@ impl LendingPoolContract {
             &Self::current_fee_schedule_version(env),
         );
         Self::append_loan_index(env, &loan_id);
+        loan_standing::index_borrower_loan(env, &borrower, &loan_id);
         env.storage().persistent().set(
             &FeatureKey::LoanOriginTerms(loan_id.clone()),
             &LoanOriginTerms {
@@ -5654,6 +5680,10 @@ impl LendingPoolContract {
             return Err(PoolError::OverPayment);
         }
 
+        // Whether this payment settled a scheduled installment on time, for
+        // the rate-tier streak. `None` for a partial or unscheduled payment.
+        let mut installment_on_time: Option<bool> = None;
+
         // If schedule exists, enforce installment logic (due dates, grace, penalties)
         if !quoted_payoff
             && env
@@ -5679,6 +5709,7 @@ impl LendingPoolContract {
                     sched.payments_made += 1u32;
                     sched.payments_missed = 0u32; // reset consecutive misses
                     sched.next_due_ledger += LEDGERS_PER_MONTH;
+                    installment_on_time = Some(true);
                 } else {
                     // partial payment within period: accept but do not advance schedule
                 }
@@ -5726,6 +5757,7 @@ impl LendingPoolContract {
 
                 // Treat this payment as covering the current installment and advance next_due accordingly
                 sched.payments_made += 1u32;
+                installment_on_time = Some(false);
                 // Advance next_due by missed_periods + 1 months (we cover current and skipped installments)
                 sched.next_due_ledger += (missed_periods + 1) * LEDGERS_PER_MONTH;
 
@@ -6022,6 +6054,10 @@ impl LendingPoolContract {
                     &(active_commitments - undisbursed),
                 );
             }
+        }
+
+        if let Some(on_time) = installment_on_time {
+            rate_tier::record_installment(&env, &loan_id, &mut loan, on_time);
         }
 
         Self::set_loan(&env, &loan_id, &loan);
@@ -8207,6 +8243,7 @@ impl LendingPoolContract {
         }
         Self::set_loan(&env, &snapshot.loan_id, &snapshot.loan);
         Self::append_loan_index(&env, &snapshot.loan_id);
+        loan_standing::index_borrower_loan(&env, &snapshot.loan.borrower, &snapshot.loan_id);
         if snapshot.schedule_present {
             env.storage().persistent().set(
                 &DataKey::LoanSchedule(snapshot.loan_id.clone()),
@@ -11635,7 +11672,14 @@ impl LendingPoolContract {
         Self::check_not_paused(&env)?;
         Self::validate_positive_amount(amount)?;
         borrower.require_auth();
+        Self::apply_credit_draw(&env, &borrower, amount)
+    }
 
+    /// The draw itself, shared by `draw_credit` and `redraw_credit`, with the
+    /// pause check, amount validation and the borrower's auth already done.
+    fn apply_credit_draw(env: &Env, borrower: &Address, amount: i128) -> Result<(), PoolError> {
+        let env = env.clone();
+        let borrower = borrower.clone();
         let config = Self::read_config(&env)?;
         Self::non_reentrant(&env, || {
             let mut line =
